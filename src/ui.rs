@@ -205,6 +205,10 @@ fn sb() -> FontFamily {
     FontFamily::Name("sb".into())
 }
 
+/// Segoe UI has more room above its letters than below, so centred text looked about
+/// 1.5 px too low on buttons. Lifting the glyphs a little centres the capitals.
+const SEGOE_TWEAK: egui::FontTweak = egui::FontTweak { scale: 1.0, y_offset_factor: -0.1, y_offset: 0.0, baseline_offset_factor: 0.0 };
+
 /// Loads Segoe UI (from the Windows fonts folder) as the UI font.
 /// The fonts are read from the system at runtime and not shipped.
 fn install_fonts(ctx: &egui::Context) {
@@ -212,14 +216,14 @@ fn install_fonts(ctx: &egui::Context) {
     let dir = std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts");
     let base = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     if let Ok(bytes) = std::fs::read(dir.join("segoeui.ttf")) {
-        fonts.font_data.insert("segoe".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        fonts.font_data.insert("segoe".into(), Arc::new(egui::FontData::from_owned(bytes).tweak(SEGOE_TWEAK)));
         if let Some(f) = fonts.families.get_mut(&FontFamily::Proportional) {
             f.insert(0, "segoe".into());
         }
     }
     let mut semibold = base.clone();
     if let Ok(bytes) = std::fs::read(dir.join("seguisb.ttf")) {
-        fonts.font_data.insert("segoe-sb".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        fonts.font_data.insert("segoe-sb".into(), Arc::new(egui::FontData::from_owned(bytes).tweak(SEGOE_TWEAK)));
         semibold.insert(0, "segoe-sb".into());
     } else if let Some(f) = fonts.families.get(&FontFamily::Proportional) {
         semibold = f.clone();
@@ -1103,9 +1107,9 @@ fn coffee_cup(p: &egui::Painter, c: Pos2, color: Color32) {
     }
 }
 
-/// Just the cup, quiet in the sidebar; a yellow circle under the mouse.
-fn coffee_icon(ui: &mut Ui) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+/// Just the cup, quiet in the sidebar at `rect`; a yellow circle under the mouse.
+fn coffee_icon(ui: &mut Ui, rect: Rect) -> Response {
+    let resp = ui.interact(rect, ui.id().with("coffee"), Sense::click());
     let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
     let p = ui.painter();
     if t > 0.0 {
@@ -1942,20 +1946,17 @@ impl App {
             if nav_simple_badge(ui, self.sel == Sel::Settings, Glyph::Gear, tr!("Einstellungen", "Settings"), update_dot).clicked() {
                 self.sel = Sel::Settings;
             }
-            if nav_simple(ui, self.sel == Sel::Help, Glyph::Help, tr!("Hilfe", "Help")).clicked() {
+            let help = nav_simple(ui, self.sel == Sel::Help, Glyph::Help, tr!("Hilfe", "Help"));
+            // The cup sits in the same row, at the right; it is checked after the row, so it wins the click.
+            let cup = Rect::from_center_size(Pos2::new(help.rect.right() - 22.0, help.rect.center().y), Vec2::splat(30.0));
+            if coffee_icon(ui, cup).clicked() {
+                open_support_page();
+            } else if help.clicked() {
                 self.sel = Sel::Help;
             }
             ui.add_space(4.0);
             let r = ui.available_rect_before_wrap();
             ui.painter().hline(r.left() + 4.0..=r.right() - 4.0, r.bottom(), Stroke::new(1.0_f32, SEP));
-            // Above the line: just the cup, right aligned, as far from the line as from the edge.
-            ui.add_space(14.0);
-            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(4.0);
-                if coffee_icon(ui).clicked() {
-                    open_support_page();
-                }
-            });
         });
     }
 
