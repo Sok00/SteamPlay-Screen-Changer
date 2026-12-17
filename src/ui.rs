@@ -1948,8 +1948,8 @@ impl App {
             ui.add_space(4.0);
             let r = ui.available_rect_before_wrap();
             ui.painter().hline(r.left() + 4.0..=r.right() - 4.0, r.bottom(), Stroke::new(1.0_f32, SEP));
-            ui.add_space(4.0);
-            // Above the line: just the cup, right aligned.
+            // Above the line: just the cup, right aligned, as far from the line as from the edge.
+            ui.add_space(14.0);
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(4.0);
                 if coffee_icon(ui).clicked() {
