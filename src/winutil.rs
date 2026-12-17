@@ -202,7 +202,7 @@ pub fn watch_quit_requests(on_quit: impl FnOnce() + Send + 'static) {
 /// Removes our notification-area icon from a background thread. tray-icon keeps its
 /// icon in a hidden window of class "tray_icon_app" and removes it on message 6006
 /// (WM_USER_HIDE_TRAYICON). Without this, the icon would linger after the exit.
-fn hide_tray_icon() {
+pub fn hide_tray_icon() {
     const WM_USER_HIDE_TRAYICON: u32 = 6006;
     let class = wide("tray_icon_app");
     let me = unsafe { GetCurrentProcessId() };

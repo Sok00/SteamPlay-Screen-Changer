@@ -1,9 +1,9 @@
 ; SPDX-License-Identifier: GPL-3.0-or-later
 ; Inno Setup script for SteamPlay Screen Changer.
-; Build with tools\build-release.ps1 (or: ISCC.exe /DAppVersion=0.1.0 installer\setup.iss).
+; Build with tools\build-release.ps1 (or: ISCC.exe /DAppVersion=0.1.1 installer\setup.iss).
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.1.1"
 #endif
 #ifndef SourceExe
   #define SourceExe "..\target\release\SteamPlayScreenChanger.exe"

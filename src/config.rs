@@ -176,6 +176,39 @@ pub struct Config {
     pub hotkey_enabled: bool,
     /// Welcome screen already shown
     pub onboarded: bool,
+    /// The owner's normal display setting, detected once on first start
+    pub home: Option<HomeDisplay>,
+    /// After a stream, always return to `home` instead of the mode saved before the stream
+    pub home_fixed: bool,
+}
+
+/// Fixed resolution the monitor returns to after every stream.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HomeDisplay {
+    pub monitor_id: String,
+    pub monitor_device: String,
+    pub monitor_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub hz: u32,
+}
+
+impl HomeDisplay {
+    pub fn from_display(d: &crate::display::DisplayInfo) -> Self {
+        Self {
+            monitor_id: d.monitor_id.clone(),
+            monitor_device: d.device.clone(),
+            monitor_name: d.monitor_name.clone(),
+            width: d.width,
+            height: d.height,
+            hz: d.hz,
+        }
+    }
+
+    pub fn mode(&self) -> crate::display::Mode {
+        crate::display::Mode { width: self.width, height: self.height, hz: self.hz }
+    }
 }
 
 impl Default for Config {
@@ -187,6 +220,8 @@ impl Default for Config {
             viewer_fps: 30,
             hotkey_enabled: true,
             onboarded: false,
+            home: None,
+            home_fixed: true,
         }
     }
 }
@@ -237,6 +272,26 @@ impl Config {
             return if p.enabled { Some(p) } else { None };
         }
         self.profiles.iter().find(|p| p.is_fallback() && p.enabled)
+    }
+
+    /// The fixed display setting to restore, if that option is on.
+    pub fn fixed_home(&self) -> Option<&HomeDisplay> {
+        self.home.as_ref().filter(|_| self.home_fixed)
+    }
+
+    /// Records the current main display as the normal setting (first start only).
+    /// Returns `true` when something was recorded.
+    pub fn detect_home(&mut self) -> bool {
+        if self.home.is_some() || RestoreState::load().is_some() {
+            return false;
+        }
+        match crate::display::primary_display() {
+            Some(d) if d.width > 0 && !d.is_parsec() => {
+                self.home = Some(HomeDisplay::from_display(&d));
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn has_device(&self, device: &str) -> bool {

@@ -56,6 +56,7 @@ Further features:
 - **Match the device**: the resolution follows what the device currently outputs. A Steam Deck in your hand reports 1280 × 800, docked to a TV maybe 1920 × 1080. If you dock it mid-stream, the resolution follows.
 - **Game profiles**: a single game can get its own settings. They take priority over the device profile.
 - **Safe restore**: the old display comes back when the stream ends, when you quit the program, and on the next start after a crash. In "Change resolution" mode the change is never saved permanently, so a Windows restart also restores it.
+- **Fixed normal resolution**: on first start the program records your normal resolution and refresh rate. After every stream the monitor goes back to exactly that, even if the resolution changed during the stream (for example because you switched the screen on). You can change it in Settings, or pick "Automatic" to restore whatever was set before the stream.
 - **Test**: try a profile for 20 seconds; afterwards it switches back on its own.
 - **Runs in the background**: closing the window keeps the program in the notification area. Right-click the icon to pause, restore or quit.
 - **Help built in**: a welcome screen, a four-step setup assistant, (i) explanations next to settings and a help page.

@@ -56,6 +56,7 @@ Außerdem:
 - **Wie das Gerät**: Die Auflösung folgt dem, was das Gerät gerade ausgibt. Ein Steam Deck in der Hand meldet 1280 × 800, am Fernseher vielleicht 1920 × 1080. Steckst du es mitten im Stream um, zieht die Auflösung nach.
 - **Spielprofile**: Ein einzelnes Spiel kann eigene Einstellungen bekommen. Sie haben Vorrang vor dem Geräteprofil.
 - **Sicher zurück**: Die alte Anzeige kommt zurück, wenn der Stream endet, wenn du das Programm beendest und beim nächsten Start nach einem Absturz. Im Modus „Auflösung ändern“ wird nichts dauerhaft gespeichert, also hilft notfalls auch ein Neustart von Windows.
+- **Feste normale Auflösung**: Beim ersten Start merkt sich das Programm deine normale Auflösung und Bildrate. Nach jedem Stream kehrt der Monitor genau dahin zurück, auch wenn sich die Auflösung während des Streams geändert hat, etwa weil du den Bildschirm eingeschaltet hast. Ändern kannst du das unter Einstellungen. Mit „Automatisch“ kommt stattdessen die Auflösung zurück, die vor dem Stream eingestellt war.
 - **Testen**: Ein Profil lässt sich 20 Sekunden lang ausprobieren. Danach stellt das Programm selbst zurück.
 - **Läuft im Hintergrund**: Schließt du das Fenster, bleibt das Programm im Infobereich. Rechtsklick auf das Symbol zeigt Pause, Wiederherstellen und Beenden.
 - **Hilfe eingebaut**: Willkommensbildschirm, Einrichtungs-Assistent in vier Schritten, (i)-Erklärungen neben den Einstellungen und eine Hilfe-Seite.

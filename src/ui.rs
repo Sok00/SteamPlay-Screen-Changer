@@ -2,7 +2,7 @@
 //! User interface (egui) following the UI concept: sidebar with devices and games,
 //! grouped settings, switches, mode control and a display sketch.
 
-use crate::config::{self, Config, Profile, ProfileMode, VirtualSource, FALLBACK};
+use crate::config::{self, Config, HomeDisplay, Profile, ProfileMode, VirtualSource, FALLBACK};
 use crate::controller::{Command, Shared, Status, TEST_SECONDS};
 use crate::display::{self, DisplayInfo, Mode};
 use crate::parsec;
@@ -144,7 +144,10 @@ pub fn exit_app(tx: &Sender<Command>) {
     if tx.send(Command::Exit(done_tx)).is_ok() {
         let _ = done_rx.recv_timeout(Duration::from_secs(20));
     }
-    TRAY.with(|t| t.borrow_mut().take());
+    // Only hide the tray icon. Dropping it here would free the menu while its own
+    // event handler is still running (Quit from the tray menu) and abort the process.
+    winutil::hide_tray_icon();
+    TRAY.with(|t| std::mem::forget(t.borrow_mut().take()));
     std::process::exit(0);
 }
 
@@ -425,6 +428,10 @@ fn info_text(title: &str) -> Option<&'static str> {
             "Auch Nicht-Steam-Spiele, die du über Remote Play startest, meldet Steam mit Namen. Den genauen Namen findest du im Protokoll bei „Spiel erkannt“.",
             "Steam also reports non-Steam games you start via Remote Play by name. You'll find the exact name in the log under “Game detected”."
         ),
+        "Nach dem Stream" | "After the stream" => tr!(
+            "Fest: Der Monitor kehrt nach jedem Stream zur Auflösung unten zurück. Das hilft, wenn sich die Auflösung während des Streams ändert, etwa weil du den Bildschirm einschaltest.\n\nAutomatisch: Der Monitor bekommt die Auflösung zurück, die er vor dem Stream hatte.\n\nBeim ersten Start erkennt das Programm deine Anzeige von selbst.",
+            "Fixed: after every stream the monitor goes back to the resolution below. This helps when the resolution changes during a stream, for example because you switch the screen on.\n\nAutomatic: the monitor gets back the resolution it had before the stream.\n\nOn first start the app detects your display on its own."
+        ),
         _ => return None,
     })
 }
@@ -688,6 +695,8 @@ fn banner(ui: &mut Ui, fill: Color32, border: Color32, dot: Color32, add: impl F
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
+                // Long banner text wraps instead of running out of the window.
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
                 ui.painter().circle_filled(r.center(), 5.0, dot);
                 add(ui);
@@ -871,6 +880,16 @@ impl App {
                 });
             }
         });
+        if let Some(h) = &self.cfg.home {
+            ui.add_space(8.0);
+            banner(ui, CELL, BORDER, GREEN, |ui| {
+                ui.label(trf!(
+                    "Deine normale Anzeige: {} × {} @ {} Hz auf {}. Nach jedem Stream kehrt der Monitor dahin zurück. Ändern kannst du das unter Einstellungen.",
+                    "Your normal display: {} × {} @ {} Hz on {}. After every stream the monitor goes back to it. You can change this in Settings.",
+                    h.width, h.height, h.hz, h.monitor_name
+                ));
+            });
+        }
         if st.steam_dir.is_none() {
             ui.add_space(8.0);
             banner(ui, RED_BG, Color32::from_rgb(90, 40, 40), RED, |ui| {
@@ -1818,6 +1837,7 @@ impl App {
                 Err(e) => crate::logger::log(trf!("Autostart konnte nicht geändert werden: {e}", "Couldn't change autostart: {e}")),
             }
         }
+        self.home_group(ui);
         group(ui, Some(tr!("Vorschau des virtuellen Bildschirms", "Virtual display preview")), |ui| {
             row(ui, true, tr!("Bildrate der Vorschau", "Preview frame rate"), Some(tr!("Nur für das Vorschaufenster: Mehr ist flüssiger, kostet aber Leistung. Auf den Stream hat das keinen Einfluss.", "Preview window only: higher is smoother but costs performance. It doesn't affect the stream.")), |ui| {
                 ui.add(egui::Slider::new(&mut self.cfg.viewer_fps, 5..=60));
@@ -1890,6 +1910,96 @@ impl App {
     }
 
     // ------------------------------------------------------------- help
+
+    /// Settings: which resolution the monitor returns to after a stream.
+    fn home_group(&mut self, ui: &mut Ui) {
+        let attached: Vec<DisplayInfo> = self.displays.iter().filter(|d| d.attached && !d.is_parsec()).cloned().collect();
+        let fixed = self.cfg.home_fixed;
+        group(ui, Some(tr!("Nach dem Stream", "After the stream")), |ui| {
+            let hint = if fixed {
+                tr!("Immer die Auflösung unten, auch wenn sie sich während des Streams geändert hat", "Always the resolution below, even if it changed during the stream")
+            } else {
+                tr!("Die Auflösung, die vor dem Stream eingestellt war", "The resolution that was set before the stream")
+            };
+            row(ui, true, tr!("Zurück zu", "Return to"), Some(hint), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                // Right-to-left layout: the first chip ends up on the right.
+                if chip(ui, self.cfg.home_fixed, tr!("Fest (Standard)", "Fixed (default)")).clicked() {
+                    self.cfg.home_fixed = true;
+                }
+                if chip(ui, !self.cfg.home_fixed, tr!("Automatisch", "Automatic")).clicked() {
+                    self.cfg.home_fixed = false;
+                }
+            });
+            if !self.cfg.home_fixed {
+                return;
+            }
+            let Some(home) = self.cfg.home.as_mut() else {
+                row_block(ui, false, |ui| {
+                    ui.label(RichText::new(tr!("Noch keine feste Auflösung gespeichert.", "No fixed resolution saved yet.")).color(ORANGE));
+                    if let Some(d) = attached.iter().find(|d| d.primary) {
+                        if secondary_button(ui, tr!("Aktuelle Anzeige übernehmen", "Use the current display")).clicked() {
+                            self.cfg.home = Some(HomeDisplay::from_display(d));
+                        }
+                    }
+                });
+                return;
+            };
+            let resolved = attached
+                .iter()
+                .find(|d| (!home.monitor_id.is_empty() && d.monitor_id == home.monitor_id) || d.device == home.monitor_device)
+                .cloned();
+            row(ui, false, tr!("Monitor", "Monitor"), None, |ui| {
+                let current = match &resolved {
+                    Some(d) => d.label(),
+                    None => trf!("{} (nicht eingeschaltet)", "{} (not switched on)", home.monitor_name),
+                };
+                egui::ComboBox::from_id_salt("home_monitor").width(300.0).selected_text(current).show_ui(ui, |ui| {
+                    for d in &attached {
+                        if ui.selectable_label(resolved.as_ref().is_some_and(|r| r.device == d.device), d.label()).clicked() {
+                            *home = HomeDisplay::from_display(d);
+                        }
+                    }
+                });
+            });
+            let modes = resolved.as_ref().map(|d| modes_for(&mut self.modes, &d.device)).unwrap_or_default();
+            let mut sizes: Vec<(u32, u32)> = Vec::new();
+            for m in &modes {
+                if !sizes.contains(&(m.width, m.height)) {
+                    sizes.push((m.width, m.height));
+                }
+            }
+            let hzs: Vec<u32> = modes.iter().filter(|m| m.width == home.width && m.height == home.height).map(|m| m.hz).collect();
+            row(ui, false, tr!("Auflösung", "Resolution"), None, |ui| {
+                egui::ComboBox::from_id_salt("home_res").width(160.0).selected_text(format!("{} × {}", home.width, home.height)).show_ui(ui, |ui| {
+                    for &(w, h) in &sizes {
+                        if ui.selectable_label(home.width == w && home.height == h, format!("{w} × {h}")).clicked() {
+                            home.width = w;
+                            home.height = h;
+                            let hz: Vec<u32> = modes.iter().filter(|m| m.width == w && m.height == h).map(|m| m.hz).collect();
+                            if !hz.contains(&home.hz) {
+                                home.hz = hz.iter().copied().max().unwrap_or(60);
+                            }
+                        }
+                    }
+                });
+            });
+            row(ui, false, tr!("Bildwiederholrate", "Refresh rate"), None, |ui| {
+                egui::ComboBox::from_id_salt("home_hz").width(160.0).selected_text(format!("{} Hz", home.hz)).show_ui(ui, |ui| {
+                    for z in &hzs {
+                        ui.selectable_value(&mut home.hz, *z, format!("{z} Hz"));
+                    }
+                });
+            });
+            if let Some(d) = resolved.as_ref().filter(|d| (d.width, d.height, d.hz) != (home.width, home.height, home.hz)) {
+                row(ui, false, tr!("Gerade eingestellt", "Currently set"), Some(&format!("{} × {} @ {} Hz", d.width, d.height, d.hz)), |ui| {
+                    if secondary_button(ui, tr!("Übernehmen", "Use this")).clicked() {
+                        *home = HomeDisplay::from_display(d);
+                    }
+                });
+            }
+        });
+    }
 
     fn help_view(&mut self, ui: &mut Ui) {
         Self::header(ui, tr!("Hilfe", "Help"), tr!("Kurz erklärt, und was tun, wenn etwas hakt", "The short version, and what to do when something's off"), |_| {});

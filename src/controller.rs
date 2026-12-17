@@ -2,7 +2,7 @@
 //! Background thread: watches Steam, applies profiles and restores the display.
 //! Runs independently of the UI (also while the window is hidden).
 
-use crate::config::{Config, Profile, ProfileMode, RestoreState, VirtualSource};
+use crate::config::{Config, HomeDisplay, Profile, ProfileMode, RestoreState, VirtualSource};
 use crate::display::{self, DisplayInfo, Mode};
 use crate::ffi::RECT;
 use crate::logger::log;
@@ -642,8 +642,9 @@ impl Worker {
                 virt_device = Some(device);
             }
         }
+        let home = self.cfg.fixed_home().cloned();
         if let Some(st) = state {
-            restore_state(st, vdd, virt_device);
+            restore_state(st, vdd, virt_device, home.as_ref());
         } else if let Some((v, idx)) = vdd {
             let _ = v.remove_display(idx);
         }
@@ -655,17 +656,50 @@ impl Worker {
     fn recover(&mut self) {
         if let Some(st) = RestoreState::load() {
             log(tr!("Das Programm wurde zuletzt nicht sauber beendet. Die Änderungen von damals werden zurückgenommen.", "The app didn't shut down cleanly last time; undoing the changes from then."));
-            restore_state(st, None, None);
+            let home = self.cfg.fixed_home().cloned();
+            restore_state(st, None, None, home.as_ref());
             RestoreState::clear();
         }
     }
 }
 
-fn restore_state(st: RestoreState, vdd: Option<(ParsecVdd, u32)>, virt_device: Option<String>) {
+/// The home display and the mode to give it, if it is connected and switched on.
+fn home_target(home: &HomeDisplay) -> Option<(DisplayInfo, Mode)> {
+    let d = display::resolve_display(&home.monitor_id, &home.monitor_device, false)?;
+    let mode = display::best_mode(&d.device, home.mode()).unwrap_or(home.mode());
+    Some((d, mode))
+}
+
+/// Puts the home display back to its fixed resolution if it differs.
+fn enforce_home(home: &HomeDisplay) {
+    let Some((d, mode)) = home_target(home) else {
+        log(trf!("„{}“ ist gerade nicht eingeschaltet, die feste Auflösung wird übersprungen.", "“{}” isn't switched on right now; skipping the fixed resolution.", home.monitor_name));
+        return;
+    };
+    if (d.width, d.height, d.hz) == (mode.width, mode.height, mode.hz) {
+        return;
+    }
+    match display::set_mode_dynamic(&d.device, mode) {
+        Ok(()) => log(trf!("Feste Auflösung {mode} auf {} wiederhergestellt.", "Restored the fixed resolution {mode} on {}.", d.monitor_name)),
+        Err(e) => log(trf!("Fehler: {e}", "Error: {e}")),
+    }
+}
+
+fn restore_state(st: RestoreState, vdd: Option<(ParsecVdd, u32)>, virt_device: Option<String>, home: Option<&HomeDisplay>) {
+    restore_saved(st, vdd, virt_device, home);
+    if let Some(h) = home {
+        enforce_home(h);
+    }
+}
+
+fn restore_saved(st: RestoreState, vdd: Option<(ParsecVdd, u32)>, virt_device: Option<String>, home: Option<&HomeDisplay>) {
     match st {
         RestoreState::Resolution { device, width, height, hz } => {
-            let m = Mode { width, height, hz };
+            // With a fixed home setting for this monitor, use it instead of the mode saved before the stream.
+            let fixed = home.and_then(home_target).filter(|(d, _)| d.device.eq_ignore_ascii_case(&device)).map(|(_, m)| m);
+            let m = fixed.unwrap_or(Mode { width, height, hz });
             match display::set_mode_dynamic(&device, m) {
+                Ok(()) if fixed.is_some() => log(trf!("Feste Auflösung {m} wiederhergestellt.", "Restored the fixed resolution {m}.")),
                 Ok(()) => log(trf!("Alte Auflösung {m} wiederhergestellt.", "Restored the original resolution {m}.")),
                 Err(e) => {
                     log(trf!("{e}. Setze auf die gespeicherte Windows-Einstellung zurück.", "{e}. Falling back to the saved Windows setting."));

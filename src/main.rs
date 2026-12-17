@@ -46,7 +46,9 @@ fn main() -> eframe::Result<()> {
     }
 
     // Single instance: a second launch brings the existing window to the front.
-    if !winutil::claim_single_instance() {
+    // Screenshot mode (SPSC_PAGE) may run next to an installed instance.
+    let screenshot_mode = std::env::var_os("SPSC_PAGE").is_some();
+    if !screenshot_mode && !winutil::claim_single_instance() {
         winutil::show_window(winutil::find_main_window());
         return Ok(());
     }
@@ -55,9 +57,18 @@ fn main() -> eframe::Result<()> {
         logger::log(trf!("Programmfehler: {info}", "Program error: {info}"));
     }));
 
-    let cfg = config::Config::load();
+    let mut cfg = config::Config::load();
     let start_hidden = std::env::args().any(|a| a == "--tray") || cfg.start_minimized;
     logger::log(trf!("{} {} gestartet.", "{} {} started.", winutil::APP_TITLE, env!("CARGO_PKG_VERSION")));
+    // First start: remember the normal display setting to return to after streams.
+    if cfg.detect_home() {
+        if let Some(h) = &cfg.home {
+            logger::log(trf!("Normale Anzeige erkannt: {} auf {}.", "Normal display detected: {} on {}.", h.mode(), h.monitor_name));
+        }
+        if let Err(e) = cfg.save() {
+            logger::log(trf!("Einstellungen konnten nicht gespeichert werden: {e}", "Couldn't save settings: {e}"));
+        }
+    }
 
     let shared = Arc::new(Mutex::new(controller::Status::default()));
     let tx = controller::spawn(cfg.clone(), shared.clone());
@@ -68,9 +79,11 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(winutil::APP_TITLE)
-            .with_inner_size([1000.0, 700.0])
+            .with_inner_size(initial_window_size())
             .with_min_inner_size([860.0, 560.0])
             .with_icon(egui::IconData { rgba: icon_px, width: size, height: size }),
+        // Open in the middle of the screen so the larger window doesn't hang off the bottom.
+        centered: true,
         ..Default::default()
     };
     let tx_ui = tx.clone();
@@ -83,4 +96,19 @@ fn main() -> eframe::Result<()> {
     ui::exit_app(&tx);
     #[allow(unreachable_code)]
     result
+}
+
+/// Start size: big enough that the welcome page and settings fit without scrolling,
+/// but never larger than the screen's work area. Called before the window exists, so
+/// the process is not yet DPI aware and the metrics come in logical pixels.
+fn initial_window_size() -> [f32; 2] {
+    const SM_CXMAXIMIZED: i32 = 61;
+    const SM_CYMAXIMIZED: i32 = 62;
+    const WANT: [f32; 2] = [1080.0, 880.0];
+    let (w, h) = unsafe { (ffi::GetSystemMetrics(SM_CXMAXIMIZED), ffi::GetSystemMetrics(SM_CYMAXIMIZED)) };
+    if w <= 0 || h <= 0 {
+        return WANT;
+    }
+    // Leave room for the title bar and the window frame.
+    [WANT[0].min(w as f32 - 40.0).max(860.0), WANT[1].min(h as f32 - 80.0).max(560.0)]
 }

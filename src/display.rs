@@ -42,7 +42,7 @@ impl DisplayInfo {
     pub fn label(&self) -> String {
         let mut s = format!("{} ({})", self.monitor_name, self.short_device());
         if self.primary {
-            s.push_str(" – Hauptbildschirm");
+            s.push_str(tr!(" – Hauptbildschirm", " – main display"));
         }
         s
     }
@@ -381,7 +381,7 @@ mod tests {
     fn enumerates_current_setup() {
         let all = list_displays(false);
         assert!(!all.is_empty(), "mindestens ein aktiver Bildschirm");
-        let primary = all.iter().find(|d| d.primary).expect("Hauptbildschirm");
+        let primary = all.iter().find(|d| d.primary).expect("primary display");
         assert_eq!((primary.x, primary.y), (0, 0));
         let modes = list_modes(&primary.device);
         let cur = Mode { width: primary.width, height: primary.height, hz: primary.hz };
