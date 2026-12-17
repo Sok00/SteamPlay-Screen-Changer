@@ -274,7 +274,7 @@ fn create_tray(ctx: &egui::Context, tx: Sender<Command>, updates: Updater) {
     let restore = MenuItem::new(tr!("Ursprüngliche Anzeige jetzt wiederherstellen", "Restore original display now"), true, None);
     let pause = CheckMenuItem::new(tr!("Automatische Umstellung pausieren", "Pause automatic switching"), true, false, None);
     let quit = MenuItem::new(tr!("Beenden (stellt die Anzeige wieder her)", "Quit (restores the display)"), true, None);
-    let quit_keep = MenuItem::new(tr!("Beenden, Anzeige so lassen", "Quit, leave the display as it is"), true, None);
+    let quit_keep = MenuItem::new(tr!("Beenden", "Quit"), true, None);
     let update = MenuItem::new(tr!("Nach Updates suchen", "Check for updates"), true, None);
     let _ = menu.append_items(&[
         &open,
