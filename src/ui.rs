@@ -974,12 +974,25 @@ fn glyph(p: &egui::Painter, c: Pos2, g: Glyph, color: Color32) {
             p.circle_filled(Pos2::new(c.x + 5.5, c.y - 0.8), 1.1, color);
         }
         Glyph::Gear => {
-            p.circle_stroke(c, 3.0, s);
-            for i in 0..8 {
-                let a = i as f32 * std::f32::consts::FRAC_PI_4;
-                let (sn, cs) = a.sin_cos();
-                p.line_segment([Pos2::new(c.x + cs * 5.5, c.y + sn * 5.5), Pos2::new(c.x + cs * 8.0, c.y + sn * 8.0)], s);
+            // One closed outline: six square-ish teeth on a ring, and a hole in the middle.
+            const TEETH: usize = 6;
+            let (outer, inner) = (8.5_f32, 6.0_f32);
+            let at = |rad: f32, a: f32| Pos2::new(c.x + rad * a.cos(), c.y + rad * a.sin());
+            let step = std::f32::consts::TAU / TEETH as f32;
+            let mut pts = Vec::new();
+            for i in 0..TEETH {
+                let m = i as f32 * step - std::f32::consts::FRAC_PI_2;
+                pts.push(at(inner, m - 0.36));
+                pts.push(at(outer, m - 0.24));
+                pts.push(at(outer, m + 0.24));
+                pts.push(at(inner, m + 0.36));
+                // ring between this tooth and the next
+                for k in 1..4 {
+                    pts.push(at(inner, m + 0.36 + (step - 0.72) * k as f32 / 4.0));
+                }
             }
+            p.add(egui::Shape::closed_line(pts, s));
+            p.circle_stroke(c, 2.6, s);
         }
         Glyph::Log => {
             p.rect_stroke(r(-6.5, -8.0, 6.5, 8.0), 1.5, s, StrokeKind::Middle);
