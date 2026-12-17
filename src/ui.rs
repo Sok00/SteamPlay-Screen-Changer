@@ -1079,6 +1079,49 @@ fn nav_action(ui: &mut Ui, title: &str) -> Response {
     resp
 }
 
+/// Yellow of Buy Me a Coffee
+const COFFEE: Color32 = Color32::from_rgb(255, 221, 0);
+const SUPPORT_URL: &str = "https://buymeacoffee.com/sok00";
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Opens the fixed support page in the browser (no other address can get here).
+fn open_support_page() {
+    let (op, url) = (crate::ffi::wide("open"), crate::ffi::wide(SUPPORT_URL));
+    unsafe { crate::ffi::ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), url.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+}
+
+/// "Buy me a coffee" pill with a cup; turns yellow under the mouse.
+fn coffee_button(ui: &mut Ui) -> Response {
+    let text = tr!("Kaffee spendieren", "Buy me a coffee");
+    let font = FontId::new(13.0, sb());
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, TEXT);
+    let size = Vec2::new(galley.size().x + 46.0, 30.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
+    let fill = Color32::from_rgb(38, 38, 42).lerp_to_gamma(COFFEE, t);
+    let fg = TEXT2.lerp_to_gamma(Color32::from_rgb(20, 20, 22), t);
+    let radius = rect.height() / 2.0;
+    let p = ui.painter();
+    p.rect_filled(rect, radius, fill);
+    p.rect_stroke(rect, radius, Stroke::new(1.0_f32, COFFEE.gamma_multiply(0.55 * (1.0 - t))), StrokeKind::Inside);
+    // cup: body, handle, steam
+    let c = Pos2::new(rect.left() + 20.0, rect.center().y + 1.0);
+    let s = Stroke::new(1.5_f32, fg);
+    p.rect_stroke(Rect::from_min_max(Pos2::new(c.x - 6.0, c.y - 3.5), Pos2::new(c.x + 4.0, c.y + 5.0)), 2.0, s, StrokeKind::Middle);
+    p.circle_stroke(Pos2::new(c.x + 5.5, c.y + 0.5), 2.2, s);
+    for dx in [-3.0, 1.0] {
+        p.line_segment([Pos2::new(c.x + dx, c.y - 9.0), Pos2::new(c.x + dx, c.y - 6.0)], s);
+    }
+    p.galley(Pos2::new(rect.left() + 34.0, rect.center().y - galley.size().y / 2.0), galley, fg);
+    if keyboard_nav(ui) && resp.has_focus() {
+        p.rect_stroke(rect.expand(2.0), radius + 2.0, Stroke::new(2.0_f32, ACCENT), StrokeKind::Outside);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(SUPPORT_URL)
+}
+
 /// Sidebar line for a program profile, with the refresh rate (the usual reason for one).
 fn program_summary(p: &Profile) -> String {
     if p.enabled {
@@ -1197,6 +1240,9 @@ impl App {
         let current = updater::current_version().to_string();
         let updated_from = Some(cfg.last_version.clone()).filter(|prev| !prev.is_empty() && updater::is_newer(&current, prev));
         cfg.last_version = current.clone();
+        if cfg.first_start == 0 {
+            cfg.first_start = unix_now();
+        }
         if updated_from.is_some() {
             crate::logger::log(trf!("Aktualisiert auf Version {}.", "Updated to version {}.", current));
             if cfg.notify_toast {
@@ -1883,6 +1929,13 @@ impl App {
                 self.sel = Sel::Help;
             }
             ui.add_space(4.0);
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(4.0);
+                if coffee_button(ui).clicked() {
+                    open_support_page();
+                }
+            });
+            ui.add_space(6.0);
             let r = ui.available_rect_before_wrap();
             ui.painter().hline(r.left() + 4.0..=r.right() - 4.0, r.bottom(), Stroke::new(1.0_f32, SEP));
         });
@@ -2522,6 +2575,36 @@ impl App {
         }
     }
 
+    /// Asks once, three days after the first start, for a coffee. Any answer ends it.
+    fn coffee_banner(&mut self, ui: &mut Ui) {
+        const WAIT: u64 = 3 * 24 * 60 * 60;
+        let due = !self.cfg.coffee_asked && self.cfg.first_start > 0 && unix_now().saturating_sub(self.cfg.first_start) >= WAIT;
+        if !due {
+            return;
+        }
+        let mut answered = false;
+        banner(ui, CELL, BORDER, COFFEE, |ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(tr!("Gefällt dir diese App?", "Do you like this app?")).family(sb()));
+                ui.label(RichText::new(tr!("Ich würde mich über einen Kaffee freuen.", "I'd be happy about a coffee.")).size(12.5).color(TEXT2));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if coffee_button(ui).clicked() {
+                        open_support_page();
+                        answered = true;
+                    }
+                    if link_button(ui, tr!("Nein danke", "No thanks")).clicked() {
+                        answered = true;
+                    }
+                });
+            });
+        });
+        ui.add_space(4.0);
+        if answered {
+            self.cfg.coffee_asked = true;
+        }
+    }
+
     /// Settings: which wins between stream and programs, and between programs.
     fn programs_group(&mut self, ui: &mut Ui) {
         group(ui, Some(tr!("Programme", "Programs")), |ui| {
@@ -3155,6 +3238,7 @@ impl eframe::App for App {
                     ui.spacing_mut().item_spacing.y = 8.0;
                     ui.multiply_opacity(page_t);
                     ui.add_space((1.0 - page_t) * 10.0);
+                    self.coffee_banner(ui);
                     self.update_banner(ui, &st);
                     match self.sel {
                         Sel::Device(i) => self.profile_view(ui, &st, PKind::Device, i),

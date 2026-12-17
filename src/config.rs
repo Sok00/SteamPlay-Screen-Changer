@@ -233,6 +233,10 @@ pub struct Config {
     pub notify_in_app: bool,
     /// Version that ran last time; a lower one means we were just updated
     pub last_version: String,
+    /// First start (Unix seconds, 0 = not known yet)
+    pub first_start: u64,
+    /// The one-time "buy me a coffee" question was answered
+    pub coffee_asked: bool,
 }
 
 /// Fixed resolution the monitor returns to after every stream.
@@ -285,6 +289,8 @@ impl Default for Config {
             notify_tray_dot: true,
             notify_in_app: true,
             last_version: String::new(),
+            first_start: 0,
+            coffee_asked: false,
         }
     }
 }
