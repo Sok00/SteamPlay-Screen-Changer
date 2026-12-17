@@ -164,8 +164,17 @@ fn guide_steps() -> [&'static str; 4] {
 
 /// Restores everything and quits.
 pub fn exit_app(tx: &Sender<Command>) {
+    exit_with(tx, Command::Exit)
+}
+
+/// Quits without touching the display.
+fn exit_app_keep(tx: &Sender<Command>) {
+    exit_with(tx, Command::ExitKeep)
+}
+
+fn exit_with(tx: &Sender<Command>, cmd: fn(std::sync::mpsc::Sender<()>) -> Command) {
     let (done_tx, done_rx) = channel();
-    if tx.send(Command::Exit(done_tx)).is_ok() {
+    if tx.send(cmd(done_tx)).is_ok() {
         let _ = done_rx.recv_timeout(Duration::from_secs(20));
     }
     // Only hide the tray icon. Dropping it here would free the menu while its own
@@ -265,6 +274,7 @@ fn create_tray(ctx: &egui::Context, tx: Sender<Command>, updates: Updater) {
     let restore = MenuItem::new(tr!("Ursprüngliche Anzeige jetzt wiederherstellen", "Restore original display now"), true, None);
     let pause = CheckMenuItem::new(tr!("Automatische Umstellung pausieren", "Pause automatic switching"), true, false, None);
     let quit = MenuItem::new(tr!("Beenden (stellt die Anzeige wieder her)", "Quit (restores the display)"), true, None);
+    let quit_keep = MenuItem::new(tr!("Beenden, Anzeige so lassen", "Quit, leave the display as it is"), true, None);
     let update = MenuItem::new(tr!("Nach Updates suchen", "Check for updates"), true, None);
     let _ = menu.append_items(&[
         &open,
@@ -277,6 +287,7 @@ fn create_tray(ctx: &egui::Context, tx: Sender<Command>, updates: Updater) {
         &PredefinedMenuItem::separator(),
         &update,
         &quit,
+        &quit_keep,
     ]);
     let ids = (
         open.id().clone(),
@@ -286,6 +297,7 @@ fn create_tray(ctx: &egui::Context, tx: Sender<Command>, updates: Updater) {
         pause.id().clone(),
         quit.id().clone(),
         update.id().clone(),
+        quit_keep.id().clone(),
     );
     UPDATE_ITEM.with(|i| *i.borrow_mut() = Some(update));
 
@@ -316,7 +328,7 @@ fn create_tray(ctx: &egui::Context, tx: Sender<Command>, updates: Updater) {
     let c2 = ctx.clone();
     let paused = AtomicBool::new(false);
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-        let (open_id, viewer_id, pull_id, restore_id, pause_id, quit_id, update_id) = &ids;
+        let (open_id, viewer_id, pull_id, restore_id, pause_id, quit_id, update_id, quit_keep_id) = &ids;
         if e.id == *open_id {
             winutil::show_main();
             c2.request_repaint();
@@ -332,6 +344,8 @@ fn create_tray(ctx: &egui::Context, tx: Sender<Command>, updates: Updater) {
             let _ = tx.send(Command::Pause(now));
         } else if e.id == *quit_id {
             exit_app(&tx);
+        } else if e.id == *quit_keep_id {
+            exit_app_keep(&tx);
         } else if e.id == *update_id {
             match updates.available() {
                 Some(r) => updates.install(r),

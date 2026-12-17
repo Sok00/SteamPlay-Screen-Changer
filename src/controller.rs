@@ -27,6 +27,9 @@ pub enum Command {
     Pause(bool),
     /// Restore, then acknowledge through the channel
     Exit(Sender<()>),
+    /// Quit without restoring: forget the saved restore state (so the next start doesn't
+    /// undo it either), then acknowledge
+    ExitKeep(Sender<()>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -260,6 +263,13 @@ impl Worker {
                 log(tr!("Programm wird beendet, die alte Anzeige kommt zurück.", "Quitting; restoring the original display."));
                 self.test_until = None;
                 self.restore();
+                let _ = done.send(());
+                return false;
+            }
+            Command::ExitKeep(done) => {
+                log(tr!("Programm wird beendet, die Anzeige bleibt, wie sie ist.", "Quitting; the display stays as it is."));
+                self.test_until = None;
+                RestoreState::clear();
                 let _ = done.send(());
                 return false;
             }
