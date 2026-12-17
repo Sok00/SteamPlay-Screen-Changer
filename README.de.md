@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <img alt="Status: Beta" src="https://img.shields.io/badge/Status-Beta-8249ff">
   <a href="https://github.com/Sok00/SteamPlay-Screen-Changer/releases/latest"><img alt="Neueste Version" src="https://img.shields.io/github/v/release/Sok00/SteamPlay-Screen-Changer?label=Version"></a>
   <img alt="Windows 10 und 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?logo=rust&logoColor=white">
@@ -22,6 +23,9 @@
 <p align="center">
   <img src="docs/screenshots/device1-de.png" width="760" alt="Geräteeinstellungen für ein Steam Deck, Auflösung „Wie das Gerät“">
 </p>
+
+> [!NOTE]
+> **Beta.** Das Programm funktioniert, ist aber neu und erst auf wenigen Systemen getestet. Rechne mit Fehlern. Geht etwas schief, kommt die alte Anzeige zurück, wenn der Stream endet, beim Beenden oder beim nächsten Start. Probleme meldest du am besten unter [Issues](https://github.com/Sok00/SteamPlay-Screen-Changer/issues), gern mit der Logdatei.
 
 ## Download
 
