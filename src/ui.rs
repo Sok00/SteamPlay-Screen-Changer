@@ -1167,6 +1167,23 @@ impl App {
                 ));
             });
         }
+        ui.add_space(8.0);
+        group(ui, None, |ui| {
+            row(
+                ui,
+                true,
+                tr!("Updates automatisch installieren", "Install updates automatically"),
+                Some(tr!(
+                    "Neue Versionen kommen von GitHub, sind signiert und werden nie während eines Streams installiert. Ändern kannst du das jederzeit unter Einstellungen.",
+                    "New versions come from GitHub, are signed and are never installed during a stream. You can change this any time in Settings."
+                )),
+                |ui| {
+                    if toggle(ui, &mut self.cfg.update_auto_install).changed() && self.cfg.update_auto_install {
+                        self.cfg.update_check = true;
+                    }
+                },
+            );
+        });
         if st.steam_dir.is_none() {
             ui.add_space(8.0);
             banner(ui, RED_BG, Color32::from_rgb(90, 40, 40), RED, |ui| {

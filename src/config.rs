@@ -229,7 +229,7 @@ impl Default for Config {
             home: None,
             home_fixed: true,
             update_check: true,
-            update_auto_install: false,
+            update_auto_install: true,
             update_skipped: String::new(),
         }
     }
