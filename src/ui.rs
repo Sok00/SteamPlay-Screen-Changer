@@ -593,7 +593,7 @@ fn muted_region<R>(ui: &mut Ui, active: bool, add: impl FnOnce(&mut Ui) -> R) ->
                 list.mutate_shape(egui::layers::ShapeIdx(i), |cs| grey_shape(&mut cs.shape, t));
             }
         });
-        let veil = Color32::from_rgba_unmultiplied(BG.r(), BG.g(), BG.b(), (t * 70.0) as u8);
+        let veil = Color32::from_rgba_unmultiplied(BG.r(), BG.g(), BG.b(), (t * 170.0) as u8);
         ui.painter().rect_filled(inner.response.rect.expand(4.0), 12.0, veil);
     }
     inner.inner
@@ -602,13 +602,23 @@ fn muted_region<R>(ui: &mut Ui, active: bool, add: impl FnOnce(&mut Ui) -> R) ->
 /// Single-line text field: rounded, with inner padding, a soft border on hover and an
 /// accent border with a faint glow while typing. `width` may be `f32::INFINITY`.
 fn text_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
+    text_field_sized(ui, text, hint, width, 34.0)
+}
+
+fn text_field_sized(ui: &mut Ui, text: &mut String, hint: &str, width: f32, height: f32) -> Response {
     let width = width.min(ui.available_width());
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     // Reserve the background slot first so it is drawn below the text.
     let bg = ui.painter().add(egui::Shape::Noop);
     let inner = rect.shrink2(Vec2::new(11.0, 0.0));
-    let resp = ui.put(
-        inner,
+    // A child Ui for the text: it doesn't move the parent's cursor, so the next widget
+    // keeps its normal spacing to the field's outer edge.
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)),
+    );
+    let resp = child.add(
         egui::TextEdit::singleline(text)
             .hint_text(RichText::new(hint).color(Color32::from_gray(120)))
             .frame(false)
@@ -1147,7 +1157,7 @@ impl App {
         .with_start_page()
     }
 
-    /// Developer aid for screenshots: `SPSC_PAGE=help|settings|log|game|addgame|guide|welcome`
+    /// Developer aid for screenshots: `SPSC_PAGE=help|settings|log|game|addgame|adddevice|guide|welcome`
     /// opens the app on that page.
     fn with_start_page(mut self) -> Self {
         let page = std::env::var("SPSC_PAGE").unwrap_or_default().to_ascii_lowercase();
@@ -1156,6 +1166,12 @@ impl App {
             "settings" => Sel::Settings,
             "log" => Sel::Log,
             "addgame" => Sel::AddGame,
+            "adddevice" => {
+                self.adding_device = true;
+                self.new_name = std::env::var("SPSC_TEXT").unwrap_or_default();
+                self.focus_new_name = true;
+                Sel::Device(0)
+            }
             "game" if !self.cfg.games.is_empty() => Sel::Game(0),
             "welcome" => Sel::Welcome,
             "guide" => {
@@ -1658,8 +1674,15 @@ impl App {
                 if self.adding_device {
                     ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 40.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.multiply_opacity(open);
-                        ui.add_space(6.0 + (1.0 - open) * 16.0);
-                        let te = text_field(ui, &mut self.new_name, tr!("Name wie in Steam", "Name as in Steam"), ui.available_width() - 106.0);
+                        // Same 6 px inset as the entries on both sides, 6 px between the parts,
+                        // and all three 32 px high, so the row lines up with the entries above.
+                        const GAP: f32 = 6.0;
+                        ui.spacing_mut().item_spacing.x = GAP;
+                        let slide = (1.0 - open) * 16.0;
+                        ui.add_space(GAP + slide);
+                        let ok_w = ui.painter().layout_no_wrap("OK".into(), FontId::proportional(14.0), TEXT).size().x + 28.0;
+                        let field_w = ui.available_width() - GAP - ok_w - 32.0 - 2.0 * GAP;
+                        let te = text_field_sized(ui, &mut self.new_name, tr!("Name wie in Steam", "Name as in Steam"), field_w, 32.0);
                         if std::mem::take(&mut self.focus_new_name) {
                             te.request_focus();
                         }
