@@ -1093,6 +1093,31 @@ fn open_support_page() {
     unsafe { crate::ffi::ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), url.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
 }
 
+/// Cup with handle and steam, centred near `c`.
+fn coffee_cup(p: &egui::Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.5_f32, color);
+    p.rect_stroke(Rect::from_min_max(Pos2::new(c.x - 6.0, c.y - 3.5), Pos2::new(c.x + 4.0, c.y + 5.0)), 2.0, s, StrokeKind::Middle);
+    p.circle_stroke(Pos2::new(c.x + 5.5, c.y + 0.5), 2.2, s);
+    for dx in [-3.0, 1.0] {
+        p.line_segment([Pos2::new(c.x + dx, c.y - 9.0), Pos2::new(c.x + dx, c.y - 6.0)], s);
+    }
+}
+
+/// Just the cup, quiet in the sidebar; a yellow circle under the mouse.
+fn coffee_icon(ui: &mut Ui) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.has_focus(), 0.15);
+    let p = ui.painter();
+    if t > 0.0 {
+        p.circle_filled(rect.center(), 15.0, COFFEE.gamma_multiply(t));
+    }
+    coffee_cup(p, rect.center() + Vec2::new(-0.5, 1.5), TEXT3.lerp_to_gamma(Color32::from_rgb(20, 20, 22), t));
+    if keyboard_nav(ui) && resp.has_focus() {
+        p.circle_stroke(rect.center(), 17.0, Stroke::new(2.0_f32, ACCENT));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("Kaffee spendieren", "Buy me a coffee"))
+}
+
 /// "Buy me a coffee" pill with a cup; turns yellow under the mouse.
 fn coffee_button(ui: &mut Ui) -> Response {
     let text = tr!("Kaffee spendieren", "Buy me a coffee");
@@ -1106,15 +1131,7 @@ fn coffee_button(ui: &mut Ui) -> Response {
     let radius = rect.height() / 2.0;
     let p = ui.painter();
     p.rect_filled(rect, radius, fill);
-    p.rect_stroke(rect, radius, Stroke::new(1.0_f32, COFFEE.gamma_multiply(0.55 * (1.0 - t))), StrokeKind::Inside);
-    // cup: body, handle, steam
-    let c = Pos2::new(rect.left() + 20.0, rect.center().y + 1.0);
-    let s = Stroke::new(1.5_f32, fg);
-    p.rect_stroke(Rect::from_min_max(Pos2::new(c.x - 6.0, c.y - 3.5), Pos2::new(c.x + 4.0, c.y + 5.0)), 2.0, s, StrokeKind::Middle);
-    p.circle_stroke(Pos2::new(c.x + 5.5, c.y + 0.5), 2.2, s);
-    for dx in [-3.0, 1.0] {
-        p.line_segment([Pos2::new(c.x + dx, c.y - 9.0), Pos2::new(c.x + dx, c.y - 6.0)], s);
-    }
+    coffee_cup(p, Pos2::new(rect.left() + 20.0, rect.center().y + 1.0), fg);
     p.galley(Pos2::new(rect.left() + 34.0, rect.center().y - galley.size().y / 2.0), galley, fg);
     if keyboard_nav(ui) && resp.has_focus() {
         p.rect_stroke(rect.expand(2.0), radius + 2.0, Stroke::new(2.0_f32, ACCENT), StrokeKind::Outside);
@@ -1929,15 +1946,16 @@ impl App {
                 self.sel = Sel::Help;
             }
             ui.add_space(4.0);
+            let r = ui.available_rect_before_wrap();
+            ui.painter().hline(r.left() + 4.0..=r.right() - 4.0, r.bottom(), Stroke::new(1.0_f32, SEP));
+            ui.add_space(4.0);
+            // Above the line: just the cup, right aligned.
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(4.0);
-                if coffee_button(ui).clicked() {
+                if coffee_icon(ui).clicked() {
                     open_support_page();
                 }
             });
-            ui.add_space(6.0);
-            let r = ui.available_rect_before_wrap();
-            ui.painter().hline(r.left() + 4.0..=r.right() - 4.0, r.bottom(), Stroke::new(1.0_f32, SEP));
         });
     }
 
@@ -2640,7 +2658,11 @@ impl App {
     // ------------------------------------------------------------- settings
 
     fn settings_view(&mut self, ui: &mut Ui, st: &Status) {
-        Self::header(ui, tr!("Einstellungen", "Settings"), tr!("So verhält sich das Programm", "How the app behaves"), |_| {});
+        Self::header(ui, tr!("Einstellungen", "Settings"), tr!("So verhält sich das Programm", "How the app behaves"), |ui| {
+            if coffee_button(ui).clicked() {
+                open_support_page();
+            }
+        });
         ui.add_space(8.0);
         let mut autostart = self.autostart;
         let mut set_auto = false;
