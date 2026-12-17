@@ -1,0 +1,26 @@
+SteamPlay Screen Changer (portable)
+===================================
+
+DEUTSCH
+
+Kein Setup nötig: SteamPlayScreenChanger.exe in einen beliebigen Ordner
+kopieren und starten. Einstellungen und Protokoll liegen in
+%APPDATA%\SteamPlay Screen Changer.
+
+Zum Entfernen das Programm über das Symbol im Infobereich beenden, den
+Ordner löschen und bei Bedarf auch %APPDATA%\SteamPlay Screen Changer.
+Hast du "Mit Windows starten" eingeschaltet, schalte es vorher in den
+Einstellungen wieder aus.
+
+ENGLISH
+
+No setup needed: copy SteamPlayScreenChanger.exe to any folder and run it.
+Settings and the log are stored in %APPDATA%\SteamPlay Screen Changer.
+
+To remove it, quit the app from its notification-area icon, then delete the
+folder and, if you like, %APPDATA%\SteamPlay Screen Changer. If you turned on
+"Start with Windows", switch it off in Settings first.
+
+Project page and source code: https://github.com/Sok00/SteamPlay-Screen-Changer
+License: GNU GPL v3 or later (LICENSE.txt); third-party licenses in
+THIRD-PARTY-LICENSES.txt.

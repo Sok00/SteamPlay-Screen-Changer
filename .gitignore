@@ -1,0 +1,12 @@
+/target
+*.tmp
+/tools/icongen/target
+/dist
+
+# Anything from Claude stays local and never goes to GitHub
+CLAUDE*.md
+claude*.md
+.claude/
+.claude*
+*.claude
+.mcp.json

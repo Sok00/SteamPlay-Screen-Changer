@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 64 64">
+  <!-- SteamPlay Screen Changer app icon (GPL-3.0-or-later). Large sizes: the arrow fades out.
+       64 grid, 2 px padding. Monitor, post and foot share the center line x = 32.
+       Every dark outline is 2.6 wide, also between monitor and foot. Concentric radii: monitor outline 8.8, white frame 6.6, screen 2.2; handheld outline 8.6, body 7.4.
+       Gradients run from blue #1b69ff (top right) to purple #8249ff (bottom left). -->
+  <defs>
+    <linearGradient id="arrow-gradient" gradientUnits="userSpaceOnUse" x1="31.5" y1="19" x2="15.5" y2="35">
+      <stop offset="0" stop-color="#1b69ff"/>
+      <stop offset="1" stop-color="#8249ff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="waves-gradient" gradientUnits="userSpaceOnUse" x1="58" y1="23" x2="41" y2="30">
+      <stop offset="0" stop-color="#1b69ff"/>
+      <stop offset="1" stop-color="#8249ff"/>
+    </linearGradient>
+    <linearGradient id="handheld-gradient" gradientUnits="userSpaceOnUse" x1="60" y1="35" x2="39" y2="52">
+      <stop offset="0" stop-color="#1b69ff"/>
+      <stop offset="1" stop-color="#8249ff"/>
+    </linearGradient>
+  </defs>
+  <g id="monitor-outline">
+    <rect id="frame-outline" x="7" y="10" width="50" height="34" rx="4.4" fill="none" stroke="#101014" stroke-width="9.6"/>
+    <path id="stand-outline" d="M32 44v8.8M14.5 52.8h35" fill="none" stroke="#101014" stroke-width="13.4" stroke-linecap="round"/>
+  </g>
+  <g id="monitor">
+    <path id="stand" d="M32 44v8.8M14.5 52.8h35" fill="none" stroke="#f5f5f7" stroke-width="8.2" stroke-linecap="round"/>
+    <rect id="frame" x="7" y="10" width="50" height="34" rx="4.4" fill="#1a1a1e" stroke="#f5f5f7" stroke-width="4.4"/>
+  </g>
+  <g id="arrow">
+    <path id="arrow-path" d="M15.5 35l16-16M20 19h11.5v11.5" fill="none" stroke="url(#arrow-gradient)" stroke-width="5.4" stroke-linecap="round" stroke-linejoin="round"/>
+    <path id="waves-outline" d="M44.36 29.87a8 8 0 0 1 10.28 0M40.82 25.66a13.5 13.5 0 0 1 17.36 0" fill="none" stroke="#101014" stroke-width="6.2" stroke-linecap="round"/>
+    <path id="waves" d="M44.36 29.87a8 8 0 0 1 10.28 0M40.82 25.66a13.5 13.5 0 0 1 17.36 0" fill="none" stroke="url(#waves-gradient)" stroke-width="3.4" stroke-linecap="round"/>
+  </g>
+  <g id="handheld">
+    <rect id="handheld-body" x="38" y="33.5" width="23" height="20" rx="8" fill="url(#handheld-gradient)" stroke="#101014" stroke-width="1.2"/>
+    <path id="play" d="M46.5 38.3v10.4l9-5.2z" fill="#ffffff" stroke="#ffffff" stroke-width="1.5" stroke-linejoin="round"/>
+  </g>
+</svg>

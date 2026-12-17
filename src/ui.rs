@@ -1,0 +1,2149 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! User interface (egui) following the UI concept: sidebar with devices and games,
+//! grouped settings, switches, mode control and a display sketch.
+
+use crate::config::{self, Config, Profile, ProfileMode, VirtualSource, FALLBACK};
+use crate::controller::{Command, Shared, Status, TEST_SECONDS};
+use crate::display::{self, DisplayInfo, Mode};
+use crate::parsec;
+use crate::winutil::{self, APP_TITLE};
+use eframe::egui::{
+    self, Align, Align2, Color32, FontFamily, FontId, Layout, Margin, Pos2, Rect, Response, RichText, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
+};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+// --- colors (dark, grouped scheme) ----------------------------------------------------
+const BG: Color32 = Color32::from_rgb(14, 14, 16);
+const SIDEBAR: Color32 = Color32::from_rgb(22, 22, 24);
+const CELL: Color32 = Color32::from_rgb(28, 28, 30);
+const ELEV: Color32 = Color32::from_rgb(44, 44, 46);
+const HOVER: Color32 = Color32::from_rgb(36, 36, 39);
+const OFF: Color32 = Color32::from_rgb(58, 58, 60);
+const SEP: Color32 = Color32::from_rgb(44, 44, 46);
+const BORDER: Color32 = Color32::from_rgb(72, 72, 74);
+const TEXT: Color32 = Color32::from_rgb(245, 245, 247);
+const TEXT2: Color32 = Color32::from_rgb(154, 154, 160);
+const TEXT3: Color32 = Color32::from_rgb(199, 199, 204);
+const ACCENT: Color32 = Color32::from_rgb(10, 132, 255);
+const ACCENT_TEXT: Color32 = Color32::from_rgb(63, 158, 255);
+const BUTTON: Color32 = Color32::from_rgb(0, 113, 236);
+const GREEN: Color32 = Color32::from_rgb(48, 209, 88);
+const GREEN_BG: Color32 = Color32::from_rgb(22, 38, 27);
+const GREEN_BORDER: Color32 = Color32::from_rgb(35, 74, 46);
+const GREEN_TEXT: Color32 = Color32::from_rgb(168, 201, 177);
+const ORANGE: Color32 = Color32::from_rgb(255, 159, 10);
+const RED: Color32 = Color32::from_rgb(255, 105, 97);
+const RED_BG: Color32 = Color32::from_rgb(44, 24, 24);
+
+const PRESETS: &[(&str, u32, u32)] = &[
+    ("Steam Deck", 1280, 800),
+    ("720p", 1280, 720),
+    ("1080p", 1920, 1080),
+    ("1200p", 1920, 1200),
+    ("1440p", 2560, 1440),
+    ("4K", 3840, 2160),
+];
+/// Project page on GitHub (help links).
+const PROJECT_URL: &str = "https://github.com/Sok00/SteamPlay-Screen-Changer";
+const HZ_CHOICES: &[u32] = &[30, 60, 90, 120, 144];
+
+thread_local! {
+    // The tray icon belongs to the main thread; keeping it here lets us remove it on quit.
+    static TRAY: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Sel {
+    Welcome,
+    Guide,
+    Device(usize),
+    Game(usize),
+    AddGame,
+    Settings,
+    Log,
+    Help,
+}
+
+#[derive(Clone, Copy)]
+enum Glyph {
+    Handheld,
+    Pc,
+    All,
+    Game,
+    Gear,
+    Log,
+    Help,
+}
+
+pub struct App {
+    cfg: Config,
+    saved_cfg: Config,
+    shared: Shared,
+    tx: Sender<Command>,
+    sel: Sel,
+    displays: Vec<DisplayInfo>,
+    displays_at: Instant,
+    modes: HashMap<String, Vec<Mode>>,
+    first_frame: bool,
+    start_hidden: bool,
+    autostart: bool,
+    adding_device: bool,
+    new_name: String,
+    game_search: String,
+    manual_game: String,
+    installed: Option<Vec<(String, String)>>,
+    info: Option<(String, bool)>,
+    guide: Guide,
+    logo: Option<egui::TextureHandle>,
+}
+
+/// State of the setup assistant.
+struct Guide {
+    step: usize,
+    device: String,
+    new_device: String,
+    mode: ProfileMode,
+    auto_res: bool,
+    width: u32,
+    height: u32,
+    hz: u32,
+    autostart: bool,
+}
+
+impl Default for Guide {
+    fn default() -> Self {
+        Self {
+            step: 0,
+            device: String::new(),
+            new_device: String::new(),
+            mode: ProfileMode::Resolution,
+            auto_res: true,
+            width: 1280,
+            height: 800,
+            hz: 60,
+            autostart: false,
+        }
+    }
+}
+
+fn guide_steps() -> [&'static str; 4] {
+    [tr!("Gerät", "Device"), tr!("Modus", "Mode"), tr!("Auflösung", "Resolution"), tr!("Fertig", "Done")]
+}
+
+/// Restores everything and quits.
+pub fn exit_app(tx: &Sender<Command>) {
+    let (done_tx, done_rx) = channel();
+    if tx.send(Command::Exit(done_tx)).is_ok() {
+        let _ = done_rx.recv_timeout(Duration::from_secs(20));
+    }
+    TRAY.with(|t| t.borrow_mut().take());
+    std::process::exit(0);
+}
+
+fn sb() -> FontFamily {
+    FontFamily::Name("sb".into())
+}
+
+/// Loads Segoe UI (from the Windows fonts folder) as the UI font.
+/// The fonts are read from the system at runtime and not shipped.
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let dir = std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts");
+    let base = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    if let Ok(bytes) = std::fs::read(dir.join("segoeui.ttf")) {
+        fonts.font_data.insert("segoe".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        if let Some(f) = fonts.families.get_mut(&FontFamily::Proportional) {
+            f.insert(0, "segoe".into());
+        }
+    }
+    let mut semibold = base.clone();
+    if let Ok(bytes) = std::fs::read(dir.join("seguisb.ttf")) {
+        fonts.font_data.insert("segoe-sb".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        semibold.insert(0, "segoe-sb".into());
+    } else if let Some(f) = fonts.families.get(&FontFamily::Proportional) {
+        semibold = f.clone();
+    }
+    fonts.families.insert(sb(), semibold);
+    ctx.set_fonts(fonts);
+}
+
+fn install_style(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
+    style.spacing.interact_size.y = 30.0;
+    for (ts, size) in [
+        (egui::TextStyle::Body, 14.0),
+        (egui::TextStyle::Button, 14.0),
+        (egui::TextStyle::Heading, 26.0),
+        (egui::TextStyle::Small, 12.5),
+        (egui::TextStyle::Monospace, 12.5),
+    ] {
+        if let Some(f) = style.text_styles.get_mut(&ts) {
+            f.size = size;
+        }
+    }
+    let v = &mut style.visuals;
+    *v = egui::Visuals::dark();
+    v.panel_fill = BG;
+    v.window_fill = CELL;
+    v.extreme_bg_color = Color32::from_rgb(18, 18, 20);
+    v.faint_bg_color = CELL;
+    v.override_text_color = Some(TEXT);
+    v.hyperlink_color = ACCENT_TEXT;
+    v.selection.bg_fill = ACCENT;
+    v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.window_stroke = Stroke::new(1.0_f32, SEP);
+    v.window_corner_radius = 10.into();
+    v.menu_corner_radius = 10.into();
+    for (w, fill) in [
+        (&mut v.widgets.inactive, ELEV),
+        (&mut v.widgets.hovered, OFF),
+        (&mut v.widgets.active, Color32::from_rgb(72, 72, 74)),
+        (&mut v.widgets.open, OFF),
+    ] {
+        w.bg_fill = fill;
+        w.weak_bg_fill = fill;
+        w.bg_stroke = Stroke::NONE;
+        w.corner_radius = 7.into();
+        w.fg_stroke = Stroke::new(1.4_f32, TEXT);
+    }
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, SEP);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    v.widgets.noninteractive.corner_radius = 7.into();
+    ctx.set_style(style);
+}
+
+fn create_tray(ctx: &egui::Context, tx: Sender<Command>) {
+    let menu = Menu::new();
+    let open = MenuItem::new(tr!("Programmfenster öffnen", "Open window"), true, None);
+    let viewer = MenuItem::new(tr!("Vorschau des virtuellen Bildschirms öffnen", "Show virtual display preview"), true, None);
+    let pull = MenuItem::new(tr!("Aktives Fenster auf den virtuellen Bildschirm verschieben", "Move active window to virtual display"), true, None);
+    let restore = MenuItem::new(tr!("Ursprüngliche Anzeige jetzt wiederherstellen", "Restore original display now"), true, None);
+    let pause = CheckMenuItem::new(tr!("Automatische Umstellung pausieren", "Pause automatic switching"), true, false, None);
+    let quit = MenuItem::new(tr!("Beenden (stellt die Anzeige wieder her)", "Quit (restores the display)"), true, None);
+    let _ = menu.append_items(&[
+        &open,
+        &PredefinedMenuItem::separator(),
+        &viewer,
+        &pull,
+        &restore,
+        &PredefinedMenuItem::separator(),
+        &pause,
+        &PredefinedMenuItem::separator(),
+        &quit,
+    ]);
+    let ids = (
+        open.id().clone(),
+        viewer.id().clone(),
+        pull.id().clone(),
+        restore.id().clone(),
+        pause.id().clone(),
+        quit.id().clone(),
+    );
+
+    let (size, px) = crate::icon::sized(crate::icon::small_icon_size());
+    let icon = tray_icon::Icon::from_rgba(px, size, size).ok();
+    let mut builder = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip(APP_TITLE)
+        .with_menu_on_left_click(false);
+    if let Some(i) = icon {
+        builder = builder.with_icon(i);
+    }
+    match builder.build() {
+        Ok(t) => TRAY.with(|cell| *cell.borrow_mut() = Some(t)),
+        Err(e) => crate::logger::log(trf!("Tray-Symbol konnte nicht erstellt werden: {e}", "Couldn't create the tray icon: {e}")),
+    }
+
+    let c1 = ctx.clone();
+    TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+            winutil::show_main();
+            c1.request_repaint();
+        }
+    }));
+    let c2 = ctx.clone();
+    let paused = AtomicBool::new(false);
+    MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        let (open_id, viewer_id, pull_id, restore_id, pause_id, quit_id) = &ids;
+        if e.id == *open_id {
+            winutil::show_main();
+            c2.request_repaint();
+        } else if e.id == *viewer_id {
+            let _ = tx.send(Command::OpenViewer);
+        } else if e.id == *pull_id {
+            let _ = tx.send(Command::MoveForeground);
+        } else if e.id == *restore_id {
+            let _ = tx.send(Command::Restore);
+        } else if e.id == *pause_id {
+            let now = !paused.load(Ordering::Relaxed);
+            paused.store(now, Ordering::Relaxed);
+            let _ = tx.send(Command::Pause(now));
+        } else if e.id == *quit_id {
+            exit_app(&tx);
+        }
+    }));
+}
+
+// --- small building blocks ----------------------------------------------------------
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+}
+
+/// Toggle switch (44 × 26) like in system settings.
+fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(44.0, 26.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+    let p = ui.painter();
+    p.rect_filled(rect, 13.0, lerp_color(OFF, GREEN, t));
+    let x = egui::lerp(rect.left() + 13.0..=rect.right() - 13.0, t);
+    p.circle_filled(Pos2::new(x, rect.center().y), 10.0, Color32::WHITE);
+    if resp.has_focus() {
+        p.rect_stroke(rect.expand(2.0), 15.0, Stroke::new(2.0_f32, ACCENT_TEXT), StrokeKind::Outside);
+    }
+    let state = *on;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, state, ""));
+    resp
+}
+
+fn primary_button(ui: &mut Ui, text: &str) -> Response {
+    ui.add(
+        egui::Button::new(RichText::new(text).family(sb()).color(Color32::WHITE))
+            .fill(BUTTON)
+            .corner_radius(8)
+            .min_size(Vec2::new(0.0, 36.0)),
+    )
+}
+
+fn secondary_button(ui: &mut Ui, text: &str) -> Response {
+    ui.add(egui::Button::new(text).fill(ELEV).corner_radius(8).min_size(Vec2::new(0.0, 32.0)))
+}
+
+/// Explanations for the (i) icons, looked up by the row or group title (either language).
+fn info_text(title: &str) -> Option<&'static str> {
+    Some(match title.trim() {
+        "Geräte" | "Devices" => tr!(
+            "Jedes Gerät, zu dem Steam schon einmal gestreamt hat, taucht hier von selbst auf, zuerst ausgeschaltet. Den Namen findest du am Steam Deck unter Einstellungen → System → Gerätename.\n\n„Alle anderen Geräte“ gilt für jedes Gerät ohne eigenes, eingeschaltetes Profil.",
+            "Every device Steam has streamed to shows up here on its own, switched off at first. On a Steam Deck you'll find the name under Settings → System → Device name.\n\n“All other devices” covers every device that has no profile of its own switched on."
+        ),
+        "Spiele" | "Games" => tr!(
+            "Ein Spielprofil schlägt das Geräteprofil. Startest du dieses Spiel über Remote Play, bekommt es seine eigene Einstellung, egal auf welchem Gerät. Für alle anderen Spiele bleibt es beim Geräteprofil.",
+            "A game profile beats the device profile. Start this game via Remote Play and it gets its own settings on any device. Every other game keeps using the device profile."
+        ),
+        "Modus" | "Mode" => tr!(
+            "Auflösung ändern: Dein Monitor läuft während des Streams in einer anderen Auflösung. Das ist die einfachste und zuverlässigste Variante.\n\nVirtueller Bildschirm: Steam streamt einen zusätzlichen, unsichtbaren Bildschirm. Dein Monitor bleibt unverändert, und das Vorschaufenster zeigt dir, was gestreamt wird.",
+            "Change resolution: your monitor runs at a different resolution while you stream. It's the simplest and most reliable option.\n\nVirtual display: Steam streams an extra, invisible display. Your monitor stays untouched, and a preview window shows you what's being streamed."
+        ),
+        "Während des Streams" | "While streaming" => tr!(
+            "Eine Skizze deiner echten Bildschirme. Blau markiert, was während des Streams zu sehen ist bzw. gestreamt wird. Danach stellt das Programm alles wieder her.",
+            "A sketch of your actual displays. Blue marks what's shown or streamed during the stream. Afterwards the app puts everything back."
+        ),
+        "Auflösung" | "Resolution" => tr!(
+            "Fest eingestellt: immer die Auflösung, die du einstellst.\n\nWie das Gerät: Die Auflösung folgt dem, was das Gerät gerade ausgibt. Ein Steam Deck in der Hand liefert 1280 × 800, am Fernseher z. B. 1920 × 1080. Steckst du das Deck mitten im Stream um, zieht die Auflösung nach. Die Angabe stammt aus dem Streaming-Protokoll von Steam.",
+            "Fixed: always the resolution you set.\n\nMatch device: the resolution follows whatever the device outputs right now. A handheld Steam Deck gives 1280 × 800, docked to a TV maybe 1920 × 1080. Dock or undock mid-stream and the resolution follows. The app reads this from Steam's streaming log."
+        ),
+        "Ersatz-Auflösung" | "Fallback resolution" => tr!(
+            "Gilt nur, bis Steam die Ausgabe des Geräts meldet, etwa beim allerersten Stream. Meist stellt das Programm ein paar Sekunden später um.",
+            "Only used until Steam reports what the device outputs, for example on the very first stream. Usually the app switches a few seconds later."
+        ),
+        "Umzustellender Monitor" | "Monitor to switch" => tr!(
+            "Der Monitor, der während des Streams umgestellt wird. „Aktueller Hauptbildschirm“ nimmt den, der gerade Hauptbildschirm ist.",
+            "The monitor that changes resolution while you stream. “Current main display” uses whichever one is the main display at the time."
+        ),
+        "Bildschirm für den Stream" | "Display to stream" => tr!(
+            "Ein schon eingerichteter virtueller Bildschirm oder ein HDMI-Dummy. Das Programm schaltet ihn für den Stream ein und danach wieder in den alten Zustand.",
+            "A virtual display or HDMI dummy you've already set up. The app turns it on for the stream and puts it back the way it was afterwards."
+        ),
+        "Bildwiederholrate" | "Refresh rate" => tr!(
+            "Wie oft der Bildschirm pro Sekunde ein neues Bild zeigt. Das Steam Deck LCD hat 60 Hz, das OLED-Modell 90 Hz. Mehr, als das Gerät anzeigen kann, bringt im Stream nichts.",
+            "How many frames per second the display shows. The Steam Deck LCD runs at 60 Hz, the OLED model at 90 Hz. Going higher than the device can show doesn't help the stream."
+        ),
+        "Quelle des virtuellen Bildschirms" | "Virtual display source" => tr!(
+            "Parsec VDD erzeugt den virtuellen Bildschirm zu Beginn des Streams und entfernt ihn danach wieder. Der Treiber ist kostenlos, muss aber separat installiert werden.\n\nVorhandener Bildschirm: ein virtueller Treiber, den du schon eingerichtet hast (z. B. „Virtual Display Driver“), oder ein HDMI-Dummy-Stecker. Er wird nur für den Stream eingeschaltet.",
+            "Parsec VDD creates the virtual display when the stream starts and removes it afterwards. The driver is free but has to be installed separately.\n\nExisting display: a virtual driver you've already set up (e.g. “Virtual Display Driver”) or an HDMI dummy plug. It's only switched on for the stream."
+        ),
+        "Auflösung fehlt im Treiber?" | "Resolution missing in driver?" => tr!(
+            "Parsec VDD bietet nur bestimmte Auflösungen an. Hier trägst du deine eigene im Treiber ein. Windows fragt dafür nach Administratorrechten.",
+            "Parsec VDD only offers certain resolutions. This adds yours to the driver; Windows will ask for admin rights."
+        ),
+        "Zum Hauptbildschirm machen" | "Make it the main display" => tr!(
+            "Windows öffnet neue Spiele auf dem Hauptbildschirm. Ist das der virtuelle Bildschirm, landen Spiele von selbst dort und damit im Stream.",
+            "Windows opens new games on the main display. If that's the virtual display, games land there, and in the stream, on their own."
+        ),
+        "Spielfenster dorthin verschieben" | "Move the game window there" => tr!(
+            "Steam meldet, welches Fenster zum gestreamten Spiel gehört, und das Programm schiebt es auf den virtuellen Bildschirm. Andere Fenster holst du mit dem Tastenkürzel nach.",
+            "Steam reports which window belongs to the streamed game, and the app moves it to the virtual display. Use the shortcut for any other window."
+        ),
+        "Vorschaufenster beim Stream öffnen" | "Open preview while streaming" => tr!(
+            "Zeigt den virtuellen Bildschirm als Fenster auf deinem Monitor. Bewegst du die Maus darüber, erscheint eine Leiste mit „Im Vordergrund“, 50 % und 100 %.",
+            "Shows the virtual display as a window on your monitor. Move the mouse over it for a bar with “On top”, 50 % and 100 %."
+        ),
+        "Vorschau des virtuellen Bildschirms" | "Virtual display preview" => tr!(
+            "Im Modus „Virtueller Bildschirm“ siehst du auf deinem Monitor nicht, was gestreamt wird. Das Vorschaufenster zeigt es verkleinert, damit du dort zum Beispiel Fenster bedienen kannst.",
+            "In “Virtual display” mode your monitor doesn't show what's being streamed. The preview window shows a scaled-down copy, so you can click around in it if you need to."
+        ),
+        "Mit Windows starten" | "Start with Windows" => tr!(
+            "Trägt das Programm in den Autostart deines Windows-Benutzerkontos ein.",
+            "Adds the app to autostart for your Windows user account."
+        ),
+        "Minimiert starten" | "Start minimized" => tr!(
+            "Beim Start erscheint nur das Symbol im Infobereich unten rechts. Ein Klick darauf öffnet das Fenster.",
+            "At startup only the icon in the notification area (bottom right) appears. Click it to open the window."
+        ),
+        "Tastenkürzel für den virtuellen Bildschirm" | "Virtual display shortcut" => tr!(
+            "Strg + Alt + Umschalt + V schiebt das gerade aktive Fenster auf den virtuellen Bildschirm.",
+            "Ctrl + Alt + Shift + V moves the active window to the virtual display."
+        ),
+        "Bildrate der Vorschau" | "Preview frame rate" => tr!(
+            "Gilt nur für das Vorschaufenster im Modus „Virtueller Bildschirm“: So oft pro Sekunde wird es neu gezeichnet. Auf den Stream zum Gerät hat das keinen Einfluss.",
+            "Only applies to the preview window in “Virtual display” mode: how often per second it redraws. It has no effect on the stream to your device."
+        ),
+        "Parsec VDD" => tr!(
+            "Kostenloser Treiber für virtuelle Bildschirme von Parsec. Du brauchst ihn nur für den Modus „Virtueller Bildschirm“ mit der Quelle Parsec.",
+            "Free virtual display driver from Parsec. You only need it for “Virtual display” mode with Parsec as the source."
+        ),
+        "Zuletzt per Remote Play gestartet" | "Recently started via Remote Play" => tr!(
+            "Spiele, die Steam beim Streamen zuletzt gemeldet hat.",
+            "Games Steam reported during recent streams."
+        ),
+        "Andere Anwendung" | "Other app" => tr!(
+            "Auch Nicht-Steam-Spiele, die du über Remote Play startest, meldet Steam mit Namen. Den genauen Namen findest du im Protokoll bei „Spiel erkannt“.",
+            "Steam also reports non-Steam games you start via Remote Play by name. You'll find the exact name in the log under “Game detected”."
+        ),
+        _ => return None,
+    })
+}
+
+/// Small (i): explanation on hover or click.
+fn info_icon(ui: &mut Ui, text: &str) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::splat(17.0), Sense::click());
+    let hot = resp.hovered() || resp.has_focus();
+    let color = if hot { ACCENT_TEXT } else { Color32::from_gray(120) };
+    let p = ui.painter();
+    p.circle_stroke(rect.center(), 7.0, Stroke::new(1.3_f32, color));
+    p.text(rect.center() + Vec2::new(0.0, 0.5), Align2::CENTER_CENTER, "i", FontId::new(11.5, sb()), color);
+    let pinned_id = resp.id.with("pinned");
+    let mut pinned = ui.data(|d| d.get_temp::<bool>(pinned_id).unwrap_or(false));
+    if resp.clicked() {
+        pinned = !pinned;
+    }
+    if pinned && ui.input(|i| i.pointer.any_click()) && !resp.clicked() {
+        pinned = false;
+    }
+    ui.data_mut(|d| d.insert_temp(pinned_id, pinned));
+    let body = |ui: &mut Ui| {
+        ui.set_max_width(340.0);
+        ui.label(RichText::new(text).size(13.0).color(TEXT));
+    };
+    if pinned {
+        egui::show_tooltip_for(ui.ctx(), ui.layer_id(), resp.id, &rect, body);
+    } else {
+        resp = resp.on_hover_ui(body);
+    }
+    resp
+}
+
+fn section_label(ui: &mut Ui, text: &str) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(RichText::new(text).family(sb()).size(12.5).color(TEXT2));
+        if let Some(i) = info_text(text) {
+            info_icon(ui, i);
+        }
+    });
+}
+
+/// Rounded group (cell background) with an optional heading.
+fn group<R>(ui: &mut Ui, label: Option<&str>, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if let Some(l) = label {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new(l).family(sb()).size(12.5).color(TEXT2));
+            if let Some(i) = info_text(l) {
+                info_icon(ui, i);
+            }
+        });
+    }
+    egui::Frame::default()
+        .fill(CELL)
+        .corner_radius(12)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add(ui)
+        })
+        .inner
+}
+
+/// A row in a group: title (+ hint) on the left, control on the right.
+fn row(ui: &mut Ui, first: bool, title: &str, hint: Option<&str>, right: impl FnOnce(&mut Ui)) {
+    if !first {
+        let r = ui.available_rect_before_wrap();
+        ui.painter().hline(r.left() + 16.0..=r.right(), r.top(), Stroke::new(1.0_f32, SEP));
+    }
+    egui::Frame::default().inner_margin(Margin::symmetric(16, 9)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+        // A row with a fixed minimum height first, control right-aligned inside it;
+        // otherwise centering would use the whole (unbounded) scroll height.
+        ui.horizontal(|ui| {
+            ui.set_min_height(34.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                right(ui);
+                let title_line = |ui: &mut Ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(RichText::new(title).size(14.0));
+                        if let Some(i) = info_text(title) {
+                            info_icon(ui, i);
+                        }
+                    });
+                };
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| match hint {
+                    Some(h) => {
+                        ui.vertical(|ui| {
+                            title_line(ui);
+                            ui.label(RichText::new(h).size(12.5).color(TEXT2));
+                        });
+                    }
+                    None => title_line(ui),
+                });
+            });
+        });
+    });
+}
+
+/// Free-form row in a group (for full-width content).
+fn row_block(ui: &mut Ui, first: bool, add: impl FnOnce(&mut Ui)) {
+    if !first {
+        let r = ui.available_rect_before_wrap();
+        ui.painter().hline(r.left() + 16.0..=r.right(), r.top(), Stroke::new(1.0_f32, SEP));
+    }
+    egui::Frame::default().inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        add(ui);
+    });
+}
+
+fn chip(ui: &mut Ui, selected: bool, text: &str) -> Response {
+    let fill = if selected { ACCENT } else { Color32::TRANSPARENT };
+    let stroke = Stroke::new(1.0_f32, if selected { ACCENT } else { BORDER });
+    ui.add(
+        egui::Button::new(RichText::new(text).size(13.0).color(if selected { Color32::WHITE } else { TEXT }))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(16)
+            .min_size(Vec2::new(0.0, 30.0)),
+    )
+}
+
+/// Icons as simple line drawings.
+fn glyph(p: &egui::Painter, c: Pos2, g: Glyph, color: Color32) {
+    let s = Stroke::new(1.6_f32, color);
+    let r = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(Pos2::new(c.x + x0, c.y + y0), Pos2::new(c.x + x1, c.y + y1));
+    match g {
+        Glyph::Handheld => {
+            p.rect_stroke(r(-9.0, -5.0, 9.0, 5.0), 3.0, s, StrokeKind::Middle);
+            p.rect_stroke(r(-3.5, -3.0, 3.5, 3.0), 1.0, s, StrokeKind::Middle);
+            p.circle_filled(Pos2::new(c.x - 6.2, c.y - 0.5), 1.1, color);
+            p.circle_filled(Pos2::new(c.x + 6.2, c.y + 1.0), 1.1, color);
+        }
+        Glyph::Pc => {
+            p.rect_stroke(r(-8.5, -7.0, 8.5, 4.0), 2.0, s, StrokeKind::Middle);
+            p.line_segment([Pos2::new(c.x, c.y + 4.0), Pos2::new(c.x, c.y + 7.5)], s);
+            p.line_segment([Pos2::new(c.x - 4.0, c.y + 7.5), Pos2::new(c.x + 4.0, c.y + 7.5)], s);
+        }
+        Glyph::All => {
+            p.rect_stroke(r(-8.5, -7.0, 2.5, 1.5), 2.0, s, StrokeKind::Middle);
+            p.rect_stroke(r(-2.5, -1.5, 8.5, 7.0), 2.0, s, StrokeKind::Middle);
+        }
+        Glyph::Game => {
+            p.rect_stroke(r(-9.0, -5.0, 9.0, 6.0), 5.0, s, StrokeKind::Middle);
+            p.line_segment([Pos2::new(c.x - 5.5, c.y + 0.5), Pos2::new(c.x - 1.5, c.y + 0.5)], s);
+            p.line_segment([Pos2::new(c.x - 3.5, c.y - 1.5), Pos2::new(c.x - 3.5, c.y + 2.5)], s);
+            p.circle_filled(Pos2::new(c.x + 3.0, c.y + 1.5), 1.1, color);
+            p.circle_filled(Pos2::new(c.x + 5.5, c.y - 0.8), 1.1, color);
+        }
+        Glyph::Gear => {
+            p.circle_stroke(c, 3.0, s);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                let (sn, cs) = a.sin_cos();
+                p.line_segment([Pos2::new(c.x + cs * 5.5, c.y + sn * 5.5), Pos2::new(c.x + cs * 8.0, c.y + sn * 8.0)], s);
+            }
+        }
+        Glyph::Log => {
+            p.rect_stroke(r(-6.5, -8.0, 6.5, 8.0), 1.5, s, StrokeKind::Middle);
+            for y in [-3.5, 0.0, 3.5] {
+                p.line_segment([Pos2::new(c.x - 3.5, c.y + y), Pos2::new(c.x + 3.5, c.y + y)], s);
+            }
+        }
+        Glyph::Help => {
+            p.circle_stroke(c, 8.0, s);
+            p.text(c + Vec2::new(0.0, 0.5), Align2::CENTER_CENTER, "?", FontId::new(12.0, sb()), color);
+        }
+    }
+}
+
+/// Sidebar entry (device/game).
+#[allow(clippy::too_many_arguments)]
+fn nav_item(ui: &mut Ui, selected: bool, g: Glyph, tile: Color32, title: &str, sub: &str, sub_color: Color32, live: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::click());
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, 8.0, ELEV);
+    } else if resp.hovered() {
+        p.rect_filled(rect, 8.0, HOVER);
+    }
+    let tile_rect = Rect::from_center_size(Pos2::new(rect.left() + 26.0, rect.center().y), Vec2::splat(32.0));
+    p.rect_filled(tile_rect, 8.0, tile);
+    glyph(p, tile_rect.center(), g, Color32::WHITE);
+    let right = if live { rect.right() - 24.0 } else { rect.right() - 8.0 };
+    let clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(rect.left() + 52.0, rect.top()), Pos2::new(right, rect.bottom())));
+    clip.text(Pos2::new(rect.left() + 52.0, rect.top() + 8.0), Align2::LEFT_TOP, title, FontId::new(14.0, sb()), TEXT);
+    clip.text(Pos2::new(rect.left() + 52.0, rect.top() + 28.0), Align2::LEFT_TOP, sub, FontId::proportional(12.0), sub_color);
+    if live {
+        p.circle_filled(Pos2::new(rect.right() - 13.0, rect.center().y), 4.0, GREEN);
+    }
+    if resp.has_focus() {
+        p.rect_stroke(rect, 8.0, Stroke::new(2.0_f32, ACCENT_TEXT), StrokeKind::Inside);
+    }
+    let t = title.to_string();
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, t.clone()));
+    resp
+}
+
+fn nav_simple(ui: &mut Ui, selected: bool, g: Glyph, title: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, 8.0, ELEV);
+    } else if resp.hovered() {
+        p.rect_filled(rect, 8.0, HOVER);
+    }
+    glyph(p, Pos2::new(rect.left() + 22.0, rect.center().y), g, TEXT3);
+    p.text(Pos2::new(rect.left() + 44.0, rect.center().y), Align2::LEFT_CENTER, title, FontId::proportional(14.0), TEXT);
+    resp
+}
+
+fn link_button(ui: &mut Ui, text: &str) -> Response {
+    ui.add(egui::Button::new(RichText::new(text).color(ACCENT_TEXT)).frame(false))
+}
+
+/// Mode control "Change resolution | Virtual display".
+fn segmented(ui: &mut Ui, mode: &mut ProfileMode) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
+    let half = (rect.width() - 6.0) / 2.0;
+    let items = [(ProfileMode::Resolution, tr!("Auflösung ändern", "Change resolution")), (ProfileMode::Virtual, tr!("Virtueller Bildschirm", "Virtual display"))];
+    let t = ui.ctx().animate_value_with_time(
+        ui.id().with("seg_anim"),
+        if *mode == ProfileMode::Virtual { 1.0 } else { 0.0 },
+        0.18,
+    );
+    ui.painter().rect_filled(rect, 10.0, CELL);
+    for (i, (m, _)) in items.iter().enumerate() {
+        let r = Rect::from_min_size(rect.min + Vec2::new(3.0 + i as f32 * half, 3.0), Vec2::new(half, 34.0));
+        let resp = ui.interact(r, ui.id().with(("seg", i)), Sense::click());
+        if resp.clicked() {
+            *mode = *m;
+        }
+        if resp.hovered() && *mode != *m {
+            ui.painter().rect_filled(r, 8.0, HOVER);
+        }
+    }
+    let ind = Rect::from_min_size(rect.min + Vec2::new(3.0 + t * half, 3.0), Vec2::new(half, 34.0));
+    ui.painter().rect_filled(ind, 8.0, OFF);
+    for (i, (m, label)) in items.iter().enumerate() {
+        let center = rect.min + Vec2::new(3.0 + i as f32 * half + half / 2.0, 20.0);
+        let color = if *mode == *m { Color32::WHITE } else { TEXT2 };
+        ui.painter().text(center, Align2::CENTER_CENTER, *label, FontId::new(14.0, sb()), color);
+    }
+}
+
+fn banner(ui: &mut Ui, fill: Color32, border: Color32, dot: Color32, add: impl FnOnce(&mut Ui)) {
+    egui::Frame::default()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(12)
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 5.0, dot);
+                add(ui);
+            });
+        });
+}
+
+/// Row "Resolution: Match device | Fixed" with a hint about the detected output size.
+fn res_source_row(ui: &mut Ui, p: &mut Profile, known: Option<(u32, u32)>, is_device: bool) {
+    let hint = match (p.auto_res, known, is_device) {
+        (true, Some((w, h)), true) => trf!("Folgt der Anzeige des Geräts, zuletzt {w} × {h}", "Follows the device's display, last seen at {w} × {h}"),
+        (true, None, true) => tr!("Folgt der Anzeige des Geräts (wird beim ersten Stream erkannt)", "Follows the device's display (detected on the first stream)").to_string(),
+        (true, _, false) => tr!("Folgt der Anzeige des Geräts, das gerade streamt", "Follows the display of whichever device is streaming").to_string(),
+        (false, _, _) => tr!("Immer die Auflösung unten, egal was das Gerät ausgibt", "Always the resolution below, whatever the device outputs").to_string(),
+    };
+    row(ui, true, tr!("Auflösung", "Resolution"), Some(&hint), |ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if chip(ui, !p.auto_res, tr!("Fest eingestellt", "Fixed")).clicked() {
+            p.auto_res = false;
+        }
+        if chip(ui, p.auto_res, tr!("Wie das Gerät", "Match device")).on_hover_text(tr!("Steam Deck in der Hand: 1280 × 800. Am Fernseher: dessen Auflösung, z. B. 1920 × 1080.", "Steam Deck handheld: 1280 × 800. Docked to a TV: the TV's resolution, e.g. 1920 × 1080.")).clicked() {
+            p.auto_res = true;
+        }
+    });
+}
+
+fn modes_for(cache: &mut HashMap<String, Vec<Mode>>, device: &str) -> Vec<Mode> {
+    cache.entry(device.to_string()).or_insert_with(|| display::list_modes(device)).clone()
+}
+
+// --- App ------------------------------------------------------------------------
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, cfg: Config, shared: Shared, tx: Sender<Command>, start_hidden: bool) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        let rp = ctx.clone();
+        crate::logger::set_repaint(Box::new(move || rp.request_repaint()));
+        install_fonts(&ctx);
+        install_style(&ctx);
+        create_tray(&ctx, tx.clone());
+        Self {
+            saved_cfg: cfg.clone(),
+            cfg,
+            shared,
+            tx,
+            sel: Sel::Device(0),
+            displays: display::list_displays(true),
+            displays_at: Instant::now(),
+            modes: HashMap::new(),
+            first_frame: true,
+            start_hidden,
+            autostart: config::autostart_enabled(),
+            adding_device: false,
+            new_name: String::new(),
+            game_search: String::new(),
+            manual_game: String::new(),
+            installed: None,
+            info: None,
+            guide: Guide::default(),
+            logo: None,
+        }
+        .with_start_page()
+    }
+
+    /// Developer aid for screenshots: `SPSC_PAGE=help|settings|log|game|addgame|guide|welcome`
+    /// opens the app on that page.
+    fn with_start_page(mut self) -> Self {
+        let page = std::env::var("SPSC_PAGE").unwrap_or_default().to_ascii_lowercase();
+        self.sel = match page.as_str() {
+            "help" => Sel::Help,
+            "settings" => Sel::Settings,
+            "log" => Sel::Log,
+            "addgame" => Sel::AddGame,
+            "game" if !self.cfg.games.is_empty() => Sel::Game(0),
+            "welcome" => Sel::Welcome,
+            "guide" => {
+                self.start_guide();
+                if let Some(step) = std::env::var("SPSC_STEP").ok().and_then(|v| v.parse().ok()) {
+                    self.guide.step = step;
+                }
+                Sel::Guide
+            }
+            _ => match page.strip_prefix("device").and_then(|n| n.parse::<usize>().ok()) {
+                Some(n) if n < self.cfg.profiles.len() => Sel::Device(n),
+                _ => self.sel,
+            },
+        };
+        self
+    }
+
+    /// The app icon as a texture (loaded once).
+    fn logo(&mut self, ctx: &egui::Context) -> egui::TextureHandle {
+        self.logo
+            .get_or_insert_with(|| {
+                let img = egui::ColorImage::from_rgba_unmultiplied([256, 256], &crate::icon::app_256());
+                ctx.load_texture("app-logo", img, egui::TextureOptions::LINEAR)
+            })
+            .clone()
+    }
+
+    fn start_guide(&mut self) {
+        let mut g = Guide { autostart: self.autostart, ..Default::default() };
+        // Preselect the first known device, preferring a Steam Deck
+        let devices: Vec<&Profile> = self.cfg.profiles.iter().filter(|p| !p.is_fallback()).collect();
+        if let Some(p) = devices.iter().find(|p| p.device.to_lowercase().contains("deck")).or(devices.first()) {
+            g.device = p.device.clone();
+            g.mode = p.mode;
+            g.auto_res = p.auto_res || !p.enabled;
+            (g.width, g.height, g.hz) = (p.width, p.height, p.hz);
+        }
+        self.guide = g;
+        self.sel = Sel::Guide;
+    }
+
+    fn finish_guide(&mut self) {
+        let g = &self.guide;
+        let name = if g.device.is_empty() { g.new_device.trim().to_string() } else { g.device.clone() };
+        let idx = match self.cfg.profiles.iter().position(|p| p.device.eq_ignore_ascii_case(&name)) {
+            Some(i) => i,
+            None => {
+                self.cfg.profiles.push(Profile::new(&name));
+                self.cfg.profiles.len() - 1
+            }
+        };
+        let p = &mut self.cfg.profiles[idx];
+        p.enabled = true;
+        p.mode = g.mode;
+        p.auto_res = g.auto_res;
+        match g.mode {
+            ProfileMode::Resolution => (p.width, p.height, p.hz) = (g.width, g.height, g.hz),
+            ProfileMode::Virtual => (p.virt_width, p.virt_height, p.virt_hz) = (g.width, g.height, g.hz),
+        }
+        if g.autostart != self.autostart {
+            match config::set_autostart(g.autostart) {
+                Ok(()) => self.autostart = g.autostart,
+                Err(e) => crate::logger::log(trf!("Autostart konnte nicht geändert werden: {e}", "Couldn't change autostart: {e}")),
+            }
+        }
+        self.cfg.onboarded = true;
+        crate::logger::log(trf!("Einrichtung abgeschlossen: Profil „{name}“ ist eingeschaltet.", "Setup finished: profile “{name}” is on."));
+        self.sel = Sel::Device(idx);
+    }
+
+    // ------------------------------------------------------------- welcome
+
+    fn welcome_view(&mut self, ui: &mut Ui, st: &Status) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(30.0);
+            let logo = self.logo(ui.ctx());
+            ui.add(egui::Image::new((logo.id(), Vec2::splat(96.0))));
+            ui.add_space(18.0);
+            ui.label(RichText::new(tr!("Willkommen bei SteamPlay Screen Changer", "Welcome to SteamPlay Screen Changer")).family(sb()).size(28.0));
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(tr!("Sobald du mit Steam Remote Play streamst, stellt das Programm deinen PC auf eine passende Auflösung um. Endet der Stream, kommt die alte zurück.", "When you stream with Steam Remote Play, your PC switches to a resolution that fits the device. When the stream ends, the old one comes back."))
+                    .size(15.0)
+                    .color(TEXT2),
+            );
+        });
+        ui.add_space(26.0);
+        let features: [(Glyph, &str, &str); 4] = [
+            (Glyph::Handheld, tr!("Pro Gerät", "Per device"), tr!("Steam Deck, Laptop, Fernseher: Jedes Gerät bekommt seine eigene Auflösung.", "Steam Deck, laptop, TV: each device gets its own resolution.")),
+            (Glyph::All, tr!("Erkennt den Fernseher", "Spots the TV"), tr!("Deck in der Hand 1280 × 800, am Fernseher 1920 × 1080. Das Programm liest es aus dem Steam-Protokoll.", "A handheld Deck is 1280 × 800, docked to a TV it's 1920 × 1080. The app reads this from Steam's log.")),
+            (Glyph::Game, tr!("Pro Spiel", "Per game"), tr!("Einzelne Spiele können eine eigene Auflösung bekommen.", "Single games can have their own resolution.")),
+            (Glyph::Pc, tr!("Sicher zurück", "Always restored"), tr!("Nach dem Stream, beim Beenden und sogar nach einem Absturz kommt die alte Anzeige zurück.", "After the stream, on quit, even after a crash, your old display settings come back.")),
+        ];
+        group(ui, None, |ui| {
+            for (i, (g, t, d)) in features.iter().enumerate() {
+                row_block(ui, i == 0, |ui| {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                        ui.painter().rect_filled(r, 9.0, ELEV);
+                        glyph(ui.painter(), r.center(), *g, ACCENT_TEXT);
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(RichText::new(*t).family(sb()));
+                            ui.label(RichText::new(*d).size(13.0).color(TEXT2));
+                        });
+                    });
+                });
+            }
+        });
+        if st.steam_dir.is_none() {
+            ui.add_space(8.0);
+            banner(ui, RED_BG, Color32::from_rgb(90, 40, 40), RED, |ui| {
+                ui.label(tr!("Steam wurde nicht gefunden. Installiere oder starte Steam, das Programm wartet so lange.", "Steam wasn't found. Install or start Steam; the app waits until it shows up."));
+            });
+        }
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            if primary_button(ui, tr!("   Einrichtung starten   ", "   Start setup   ")).clicked() {
+                self.start_guide();
+            }
+            ui.add_space(4.0);
+            if link_button(ui, tr!("Überspringen und selbst einstellen", "Skip and set it up myself")).clicked() {
+                self.cfg.onboarded = true;
+                self.sel = Sel::Device(0);
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new(tr!("Dauert etwa eine Minute. Unter Einstellungen kannst du den Assistenten später noch einmal starten.", "Takes about a minute. You can run it again later from Settings.")).size(12.5).color(TEXT2));
+        });
+    }
+
+    // ------------------------------------------------------------- setup assistant
+
+    fn guide_view(&mut self, ui: &mut Ui, st: &Status) {
+        // progress
+        ui.horizontal(|ui| {
+            for (i, name) in guide_steps().iter().enumerate() {
+                let done = i < self.guide.step;
+                let cur = i == self.guide.step;
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                let fill = if done || cur { ACCENT } else { OFF };
+                ui.painter().circle_filled(r.center(), 11.0, fill);
+                let t = if done { "✓".to_string() } else { (i + 1).to_string() };
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, t, FontId::new(12.0, sb()), Color32::WHITE);
+                ui.label(RichText::new(*name).color(if cur { TEXT } else { TEXT2 }).family(if cur { sb() } else { FontFamily::Proportional }));
+                if i + 1 < guide_steps().len() {
+                    let (l, _) = ui.allocate_exact_size(Vec2::new(28.0, 24.0), Sense::hover());
+                    ui.painter().hline(l.x_range(), l.center().y, Stroke::new(1.5_f32, if done { ACCENT } else { OFF }));
+                }
+            }
+        });
+        ui.add_space(22.0);
+
+        let can_next = match self.guide.step {
+            0 => !self.guide.device.is_empty() || !self.guide.new_device.trim().is_empty(),
+            _ => true,
+        };
+        match self.guide.step {
+            0 => self.guide_device(ui, st),
+            1 => self.guide_mode(ui, st),
+            2 => self.guide_resolution(ui),
+            _ => self.guide_done(ui),
+        }
+
+        ui.add_space(26.0);
+        ui.horizontal(|ui| {
+            if self.guide.step > 0 {
+                if secondary_button(ui, tr!("Zurück", "Back")).clicked() {
+                    self.guide.step -= 1;
+                }
+            } else if secondary_button(ui, tr!("Abbrechen", "Cancel")).clicked() {
+                self.sel = if self.cfg.onboarded { Sel::Settings } else { Sel::Welcome };
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let last = self.guide.step + 1 == guide_steps().len();
+                let label = if last { tr!("Fertig, Profil einschalten", "Done, turn profile on") } else { tr!("Weiter", "Next") };
+                let b = ui.add_enabled_ui(can_next, |ui| primary_button(ui, &format!("  {label}  "))).inner;
+                if b.clicked() {
+                    if last {
+                        self.finish_guide();
+                    } else {
+                        self.guide.step += 1;
+                    }
+                }
+            });
+        });
+    }
+
+    fn guide_device(&mut self, ui: &mut Ui, st: &Status) {
+        ui.label(RichText::new(tr!("Wohin streamst du?", "Where do you stream to?")).family(sb()).size(26.0));
+        ui.label(RichText::new(tr!("Wähle das Gerät, auf dem du spielst. Weitere kannst du später hinzufügen.", "Pick the device you play on. You can add more later.")).color(TEXT2));
+        ui.add_space(10.0);
+        let devices: Vec<String> = self.cfg.profiles.iter().filter(|p| !p.is_fallback()).map(|p| p.device.clone()).collect();
+        if !devices.is_empty() {
+            group(ui, Some(tr!("Von Steam erkannte Geräte", "Devices Steam has seen")), |ui| {
+                for (i, d) in devices.iter().enumerate() {
+                    let sel = self.guide.device == *d;
+                    let live = st.stream_active && st.stream_device.eq_ignore_ascii_case(d);
+                    let g = if d.to_lowercase().contains("deck") { Glyph::Handheld } else { Glyph::Pc };
+                    if i > 0 {
+                        let r = ui.available_rect_before_wrap();
+                        ui.painter().hline(r.left() + 16.0..=r.right(), r.top(), Stroke::new(1.0_f32, SEP));
+                    }
+                    egui::Frame::default().inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
+                        let sub = if live { tr!("streamt gerade", "streaming now") } else if sel { tr!("ausgewählt", "selected") } else { "" };
+                        if nav_item(ui, sel, g, if sel { ACCENT } else { OFF }, d, sub, ACCENT_TEXT, live).clicked() {
+                            self.guide.device = d.clone();
+                            self.guide.new_device.clear();
+                        }
+                    });
+                }
+            });
+        } else {
+            banner(ui, CELL, SEP, ORANGE, |ui| {
+                ui.label(
+                    RichText::new(tr!("Steam hat noch kein Gerät gemeldet. Starte kurz einen Stream oder trag den Namen unten ein.", "Steam hasn't reported a device yet. Start a short stream, or type the name below."))
+                        .color(TEXT3),
+                );
+            });
+        }
+        group(ui, Some(tr!("Anderes Gerät", "Other device")), |ui| {
+            row_block(ui, true, |ui| {
+                ui.label(RichText::new(tr!("Gerätename wie in Steam (am Steam Deck: Einstellungen → System → Gerätename)", "Device name as Steam shows it (on a Steam Deck: Settings → System → Device name)")).size(12.5).color(TEXT2));
+                let te = ui.add(egui::TextEdit::singleline(&mut self.guide.new_device).hint_text(tr!("z. B. steamdeck", "e.g. steamdeck")).desired_width(280.0));
+                if te.changed() && !self.guide.new_device.trim().is_empty() {
+                    self.guide.device.clear();
+                }
+            });
+        });
+    }
+
+    fn guide_mode(&mut self, ui: &mut Ui, st: &Status) {
+        ui.label(RichText::new(tr!("Wie soll umgestellt werden?", "How should it switch?")).family(sb()).size(26.0));
+        ui.label(RichText::new(tr!("Im Zweifel „Auflösung ändern“: Das klappt immer und braucht keine Zusatzsoftware.", "If unsure, pick “Change resolution”. It always works and needs nothing extra.")).color(TEXT2));
+        ui.add_space(10.0);
+        let parsec = if st.parsec_installed { tr!("Parsec VDD ist installiert.", "Parsec VDD is installed.") } else { tr!("Braucht den kostenlosen Treiber Parsec VDD (lässt sich später einrichten).", "Needs the free Parsec VDD driver (you can set that up later).") };
+        let cards = [
+            (ProfileMode::Resolution, Glyph::Pc, tr!("Auflösung ändern", "Change resolution"), tr!("Empfohlen", "Recommended"), tr!("Dein Monitor läuft während des Streams in der Auflösung des Geräts und bekommt danach seine alte zurück.", "Your monitor runs at the device's resolution while you stream, then gets its old one back.").to_string()),
+            (ProfileMode::Virtual, Glyph::All, tr!("Virtueller Bildschirm", "Virtual display"), tr!("Für Fortgeschrittene", "For advanced users"), trf!("Steam streamt einen zusätzlichen, unsichtbaren Bildschirm, und dein Monitor bleibt, wie er ist. {parsec}", "Steam streams an extra, invisible display and your monitor stays as it is. {parsec}")),
+        ];
+        ui.columns(2, |cols| {
+            for (col, (m, g, t, tag, d)) in cols.iter_mut().zip(cards.iter()) {
+                let sel = self.guide.mode == *m;
+                let resp = egui::Frame::default()
+                    .fill(if sel { Color32::from_rgb(18, 36, 60) } else { CELL })
+                    .stroke(Stroke::new(if sel { 2.0_f32 } else { 1.0_f32 }, if sel { ACCENT } else { SEP }))
+                    .corner_radius(14)
+                    .inner_margin(Margin::same(18))
+                    .show(col, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_min_height(170.0);
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                        ui.painter().rect_filled(r, 10.0, if sel { ACCENT } else { ELEV });
+                        glyph(ui.painter(), r.center(), *g, Color32::WHITE);
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(*t).family(sb()).size(17.0));
+                        ui.label(RichText::new(*tag).size(12.5).color(if sel { ACCENT_TEXT } else { TEXT2 }));
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(d).size(13.0).color(TEXT3));
+                    })
+                    .response
+                    .interact(Sense::click());
+                if resp.clicked() {
+                    self.guide.mode = *m;
+                }
+            }
+        });
+    }
+
+    fn guide_resolution(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new(tr!("Welche Auflösung?", "Which resolution?")).family(sb()).size(26.0));
+        ui.label(RichText::new(tr!("„Wie das Gerät“ merkt, ob du in der Hand oder am Fernseher spielst.", "“Match device” notices whether you're playing handheld or on a TV.")).color(TEXT2));
+        ui.add_space(10.0);
+        let g = &mut self.guide;
+        group(ui, None, |ui| {
+            for (i, (auto, t, d)) in [
+                (true, tr!("Wie das Gerät (empfohlen)", "Match device (recommended)"), tr!("Folgt dem, was das Gerät ausgibt: Steam Deck in der Hand 1280 × 800, am Fernseher z. B. 1920 × 1080. Steckst du das Deck mitten im Stream um, zieht die Auflösung nach.", "Follows what the device outputs: Steam Deck handheld 1280 × 800, on a TV e.g. 1920 × 1080. Dock or undock mid-stream and the resolution follows.")),
+                (false, tr!("Feste Auflösung", "Fixed resolution"), tr!("Immer genau die Auflösung, die du hier wählst.", "Always exactly the resolution you pick here.")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                row_block(ui, i == 0, |ui| {
+                    let resp = ui
+                        .horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                            let sel = g.auto_res == auto;
+                            ui.painter().circle_stroke(r.center(), 9.0, Stroke::new(1.5_f32, if sel { ACCENT } else { BORDER }));
+                            if sel {
+                                ui.painter().circle_filled(r.center(), 5.5, ACCENT);
+                            }
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(RichText::new(t).family(sb()));
+                                ui.label(RichText::new(d).size(13.0).color(TEXT2));
+                            });
+                        })
+                        .response
+                        .interact(Sense::click());
+                    if resp.clicked() {
+                        g.auto_res = auto;
+                    }
+                });
+            }
+        });
+        let title = if g.auto_res { tr!("Ersatz-Auflösung, bis das Gerät erkannt ist", "Fallback until the device is detected") } else { tr!("Auflösung", "Resolution") };
+        group(ui, Some(title), |ui| {
+            row_block(ui, true, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (name, w, h) in PRESETS.iter().take(5) {
+                        let sel = g.width == *w && g.height == *h;
+                        if chip(ui, sel, &format!("{name}  {w} × {h}")).clicked() {
+                            g.width = *w;
+                            g.height = *h;
+                        }
+                    }
+                });
+            });
+            row(ui, false, tr!("Bildwiederholrate", "Refresh rate"), None, |ui| {
+                egui::ComboBox::from_id_salt("guide_hz").width(120.0).selected_text(format!("{} Hz", g.hz)).show_ui(ui, |ui| {
+                    for z in HZ_CHOICES {
+                        ui.selectable_value(&mut g.hz, *z, format!("{z} Hz"));
+                    }
+                });
+            });
+        });
+    }
+
+    fn guide_done(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new(tr!("Alles bereit", "All set")).family(sb()).size(26.0));
+        ui.label(RichText::new(tr!("Ab jetzt reicht es, einen Stream zu starten.", "From now on, just start a stream.")).color(TEXT2));
+        ui.add_space(10.0);
+        let g = &mut self.guide;
+        let name = if g.device.is_empty() { g.new_device.trim().to_string() } else { g.device.clone() };
+        let mode = match g.mode {
+            ProfileMode::Resolution => tr!("Auflösung ändern", "Change resolution"),
+            ProfileMode::Virtual => tr!("Virtueller Bildschirm", "Virtual display"),
+        };
+        let res = if g.auto_res { trf!("Wie das Gerät (sonst {} × {})", "Match device (otherwise {} × {})", g.width, g.height) } else { format!("{} × {}", g.width, g.height) };
+        group(ui, Some(tr!("Zusammenfassung", "Summary")), |ui| {
+            row(ui, true, tr!("Gerät", "Device"), None, |ui| {
+                ui.label(RichText::new(&name).color(TEXT2));
+            });
+            row(ui, false, tr!("Modus", "Mode"), None, |ui| {
+                ui.label(RichText::new(mode).color(TEXT2));
+            });
+            row(ui, false, tr!("Auflösung", "Resolution"), None, |ui| {
+                ui.label(RichText::new(&res).color(TEXT2));
+            });
+            row(ui, false, tr!("Bildwiederholrate", "Refresh rate"), None, |ui| {
+                ui.label(RichText::new(format!("{} Hz", g.hz)).color(TEXT2));
+            });
+        });
+        group(ui, Some(tr!("Allgemein", "General")), |ui| {
+            row(ui, true, tr!("Mit Windows starten", "Start with Windows"), Some(tr!("Läuft im Infobereich und verpasst so keinen Stream", "Sits in the notification area so it never misses a stream")), |ui| {
+                toggle(ui, &mut g.autostart);
+            });
+        });
+        ui.add_space(6.0);
+        group(ui, Some(tr!("So geht es weiter", "What happens next")), |ui| {
+            for (i, t) in [
+                tr!("1.  Starte einen Stream auf dem Gerät, und die Auflösung wird umgestellt.", "1.  Start a stream on the device and the resolution switches."),
+                tr!("2.  Beende den Stream, und die alte Auflösung kommt zurück.", "2.  End the stream and the old resolution comes back."),
+                tr!("3.  Schließt du das Fenster, läuft das Programm im Infobereich unten rechts weiter. Dort kannst du es auch pausieren.", "3.  Closing the window only hides it. The app keeps running in the notification area (bottom right), where you can also pause it."),
+                tr!("4.  Das (i) neben einer Einstellung erklärt, wofür sie gut ist.", "4.  The (i) next to a setting explains what it's for."),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                row_block(ui, i == 0, |ui| {
+                    ui.label(RichText::new(t).color(TEXT3));
+                });
+            }
+        });
+    }
+
+    fn refresh_displays(&mut self) {
+        self.displays = display::list_displays(true);
+        self.displays_at = Instant::now();
+        self.modes.clear();
+    }
+
+    fn sync_config(&mut self, st: &Status) {
+        // Add devices Steam has seen (switched off). Skipped in screenshot mode
+        // (SPSC_PAGE set) so real device names don't end up in published images.
+        let screenshot_mode = std::env::var_os("SPSC_PAGE").is_some();
+        for d in st.known_devices.iter().filter(|_| !screenshot_mode) {
+            if !self.cfg.has_device(d) {
+                self.cfg.profiles.push(Profile::new(d));
+            }
+        }
+        if self.cfg != self.saved_cfg {
+            if let Err(e) = self.cfg.save() {
+                crate::logger::log(trf!("Einstellungen konnten nicht gespeichert werden: {e}", "Couldn't save settings: {e}"));
+            }
+            let _ = self.tx.send(Command::Config(self.cfg.clone()));
+            self.saved_cfg = self.cfg.clone();
+        }
+        match self.sel {
+            Sel::Device(i) if i >= self.cfg.profiles.len() => self.sel = Sel::Device(0),
+            Sel::Game(i) if i >= self.cfg.games.len() => self.sel = Sel::Device(0),
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------- sidebar
+
+    fn sidebar(&mut self, ui: &mut Ui, st: &Status) {
+        // status card
+        let (dot, title, sub) = if st.paused {
+            (ORANGE, tr!("Pausiert", "Paused").to_string(), tr!("Streams stellen nichts um", "Streams won't switch anything").to_string())
+        } else if let Some(a) = st.applied.as_ref().filter(|a| a.is_test) {
+            let _ = a;
+            (ACCENT, tr!("Test läuft", "Test running").to_string(), trf!("Zurück in {} s", "Back in {} s", st.test_remaining.unwrap_or(0)))
+        } else if st.applied.is_some() {
+            let sub = match &st.stream_game {
+                Some(g) => format!("{}: {}", st.stream_device, g),
+                None => trf!("{} streamt gerade", "{} is streaming", st.stream_device),
+            };
+            (GREEN, tr!("Stream aktiv", "Streaming").to_string(), sub)
+        } else if st.stream_active {
+            (ORANGE, tr!("Stream ohne Profil", "Stream without profile").to_string(), trf!("{} streamt ohne Profil", "{} is streaming", st.stream_device))
+        } else if st.steam_dir.is_none() {
+            (RED, tr!("Steam nicht gefunden", "Steam not found").to_string(), tr!("Steam installieren und starten", "Install and start Steam").to_string())
+        } else {
+            (Color32::from_gray(142), tr!("Bereit", "Ready").to_string(), tr!("Wartet auf Steam Remote Play", "Waiting for Steam Remote Play").to_string())
+        };
+        egui::Frame::default()
+            .fill(Color32::from_rgb(31, 31, 34))
+            .corner_radius(10)
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 4.0, dot);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(RichText::new(title).family(sb()).size(13.0));
+                        ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(TEXT2)).truncate());
+                    });
+                });
+            });
+        ui.add_space(8.0);
+
+        let bottom_h = 140.0;
+        egui::ScrollArea::vertical()
+            .max_height((ui.available_height() - bottom_h).max(120.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                section_label(ui, tr!("   Geräte", "   Devices"));
+                for i in 0..self.cfg.profiles.len() {
+                    let p = &self.cfg.profiles[i];
+                    let g = if p.is_fallback() {
+                        Glyph::All
+                    } else if p.device.to_lowercase().contains("steamdeck") || p.device.to_lowercase().contains("deck") {
+                        Glyph::Handheld
+                    } else {
+                        Glyph::Pc
+                    };
+                    let live = st.stream_active && !p.is_fallback() && p.device.eq_ignore_ascii_case(&st.stream_device);
+                    let tile = if p.enabled { ACCENT } else { OFF };
+                    let sub_color = if p.enabled { ACCENT_TEXT } else { TEXT2 };
+                    let (title, sub) = (p.title(), p.summary());
+                    if nav_item(ui, self.sel == Sel::Device(i), g, tile, &title, &sub, sub_color, live).clicked() {
+                        self.sel = Sel::Device(i);
+                    }
+                }
+                if self.adding_device {
+                    ui.horizontal(|ui| {
+                        let te = ui.add(egui::TextEdit::singleline(&mut self.new_name).hint_text(tr!("Name wie in Steam", "Name as in Steam")).desired_width(150.0));
+                        let name = self.new_name.trim().to_string();
+                        let ok = !name.is_empty() && name != FALLBACK && !self.cfg.has_device(&name);
+                        let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui.add_enabled(ok, egui::Button::new("OK")).clicked() || (enter && ok) {
+                            self.cfg.profiles.push(Profile::new(&name));
+                            self.sel = Sel::Device(self.cfg.profiles.len() - 1);
+                            self.new_name.clear();
+                            self.adding_device = false;
+                        }
+                        if ui.button("✕").on_hover_text(tr!("Abbrechen", "Cancel")).clicked() {
+                            self.adding_device = false;
+                        }
+                    });
+                } else if link_button(ui, tr!("+  Gerät hinzufügen", "+  Add device")).clicked() {
+                    self.adding_device = true;
+                }
+
+                ui.add_space(10.0);
+                section_label(ui, tr!("   Spiele", "   Games"));
+                if self.cfg.games.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(RichText::new(tr!("Eigene Auflösung für einzelne Spiele", "Own resolution for single games")).size(12.0).color(TEXT2));
+                    });
+                }
+                for i in 0..self.cfg.games.len() {
+                    let g = &self.cfg.games[i];
+                    let live = st.applied.as_ref().is_some_and(|a| a.profile_key == g.key(true));
+                    let tile = if g.enabled { ACCENT } else { OFF };
+                    let sub_color = if g.enabled { ACCENT_TEXT } else { TEXT2 };
+                    let (title, sub) = (g.title(), g.summary());
+                    if nav_item(ui, self.sel == Sel::Game(i), Glyph::Game, tile, &title, &sub, sub_color, live).clicked() {
+                        self.sel = Sel::Game(i);
+                    }
+                }
+                if link_button(ui, tr!("+  Spiel hinzufügen", "+  Add game")).clicked() {
+                    self.sel = Sel::AddGame;
+                }
+            });
+
+        // Bottom: help, settings and log
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if nav_simple(ui, self.sel == Sel::Log, Glyph::Log, tr!("Protokoll", "Log")).clicked() {
+                self.sel = Sel::Log;
+            }
+            if nav_simple(ui, self.sel == Sel::Settings, Glyph::Gear, tr!("Einstellungen", "Settings")).clicked() {
+                self.sel = Sel::Settings;
+            }
+            if nav_simple(ui, self.sel == Sel::Help, Glyph::Help, tr!("Hilfe", "Help")).clicked() {
+                self.sel = Sel::Help;
+            }
+            ui.add_space(4.0);
+            let r = ui.available_rect_before_wrap();
+            ui.painter().hline(r.left() + 4.0..=r.right() - 4.0, r.bottom(), Stroke::new(1.0_f32, SEP));
+        });
+    }
+
+    // ------------------------------------------------------------- profile view
+
+    fn header(ui: &mut Ui, title: &str, detail: &str, right: impl FnOnce(&mut Ui)) {
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                right(ui);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new(title).family(sb()).size(26.0));
+                        ui.label(RichText::new(detail).color(TEXT2));
+                    });
+                });
+            });
+        });
+    }
+
+    fn profile_view(&mut self, ui: &mut Ui, st: &Status, is_game: bool, idx: usize) {
+        let mut p = if is_game { self.cfg.games[idx].clone() } else { self.cfg.profiles[idx].clone() };
+        let key = p.key(is_game);
+        let detail = if is_game {
+            if p.app_id.is_empty() {
+                tr!("Eigene Anwendung, erkannt am Namen", "Custom app, matched by name").to_string()
+            } else {
+                trf!("Steam-App {}, hat Vorrang vor Geräteprofilen", "Steam app {}, overrides device profiles", p.app_id)
+            }
+        } else if p.is_fallback() {
+            tr!("Gilt für jedes Gerät ohne eigenes aktives Profil", "Used for every device without its own active profile").to_string()
+        } else if st.stream_active && st.stream_device.eq_ignore_ascii_case(&p.device) {
+            trf!("Streamt gerade ({})", "Streaming now ({})", st.stream_ip)
+        } else {
+            tr!("Im Netzwerk gefunden", "Found on your network").to_string()
+        };
+        let switch_label = if is_game { tr!("Profil aktiv", "Profile on") } else { tr!("Bei Stream anwenden", "Use when streaming") };
+        Self::header(ui, &p.title(), &detail, |ui| {
+            egui::Frame::default().fill(CELL).corner_radius(10).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    toggle(ui, &mut p.enabled).on_hover_text(if is_game {
+                        tr!("Wenn eingeschaltet, bekommt dieses Spiel beim Start über Remote Play diese Einstellung.", "When on, this game gets these settings when started via Remote Play.")
+                    } else {
+                        tr!("Wenn eingeschaltet, gilt das Profil bei jedem Stream zu diesem Gerät.", "When on, this profile applies whenever you stream to this device.")
+                    });
+                    ui.label(switch_label);
+                    info_icon(
+                        ui,
+                        if is_game {
+                            tr!(
+                                "Eingeschaltet: Startest du dieses Spiel über Remote Play, gelten diese Einstellungen statt der des Geräts. Ausgeschaltet: Das Profil wird ignoriert.",
+                                "On: start this game via Remote Play and these settings replace the device's. Off: the profile is ignored."
+                            )
+                        } else {
+                            tr!(
+                                "Eingeschaltet: Sobald du zu diesem Gerät streamst, gilt die Einstellung unten. Nach dem Stream kommt die alte zurück. Ausgeschaltet: Bei diesem Gerät passiert nichts.",
+                                "On: whenever you stream to this device, the settings below apply and the old ones return afterwards. Off: nothing happens for this device."
+                            )
+                        },
+                    );
+                });
+            });
+        });
+        ui.add_space(12.0);
+
+        if !is_game && !p.is_fallback() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tr!("Gerätename in Steam", "Device name in Steam")).color(TEXT2));
+                ui.add(egui::TextEdit::singleline(&mut p.device).desired_width(220.0));
+            });
+            ui.add_space(4.0);
+        } else if is_game && p.app_id.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tr!("Name wie im Steam-Log", "Name as in the Steam log")).color(TEXT2));
+                ui.add(egui::TextEdit::singleline(&mut p.device).desired_width(260.0));
+            });
+            ui.add_space(4.0);
+        }
+
+        if let Some(e) = &st.last_error {
+            banner(ui, RED_BG, Color32::from_rgb(90, 40, 40), RED, |ui| {
+                ui.label(RichText::new(trf!("Letzter Fehler: {e}", "Last error: {e}")).color(Color32::from_rgb(255, 200, 196)));
+            });
+            ui.add_space(8.0);
+        }
+        if let Some(a) = st.applied.as_ref().filter(|a| a.profile_key == key && !a.is_test) {
+            let summary = a.summary.clone();
+            let since = a.since.clone();
+            let is_virtual = a.is_virtual;
+            let viewer_open = st.viewer_open;
+            let tx = self.tx.clone();
+            banner(ui, GREEN_BG, GREEN_BORDER, GREEN, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if secondary_button(ui, tr!("Anzeige jetzt wiederherstellen", "Restore display now")).clicked() {
+                        let _ = tx.send(Command::Restore);
+                    }
+                    if is_virtual && !viewer_open && secondary_button(ui, tr!("Vorschau des virtuellen Bildschirms", "Virtual display preview")).clicked() {
+                        let _ = tx.send(Command::OpenViewer);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(RichText::new(trf!("Stream läuft: {summary}", "Streaming: {summary}")).family(sb()));
+                            ui.label(
+                                RichText::new(trf!("Seit {since} Uhr. Endet der Stream, kommt die alte Anzeige zurück.", "Since {since}. Your old display comes back when the stream ends."))
+                                    .size(12.5)
+                                    .color(GREEN_TEXT),
+                            );
+                        });
+                    });
+                });
+            });
+            ui.add_space(8.0);
+        }
+
+        let is_device = !is_game && !p.is_fallback();
+        let known = if is_device {
+            st.last_outputs.iter().find(|(k, _)| k.eq_ignore_ascii_case(&p.device)).map(|(_, v)| *v)
+        } else {
+            None
+        };
+        let enabled = p.enabled;
+        ui.add_enabled_ui(enabled, |ui| {
+            section_label(ui, tr!(" Modus", " Mode"));
+            segmented(ui, &mut p.mode);
+            ui.add_space(10.0);
+            self.sketch_card(ui, &p.with_client_size(known));
+            match p.mode {
+                ProfileMode::Resolution => self.resolution_group(ui, &mut p, known, is_device),
+                ProfileMode::Virtual => self.virtual_groups(ui, &mut p, st, known, is_device),
+            }
+        });
+
+        ui.add_space(16.0);
+        let stream_profile_active = st.applied.as_ref().is_some_and(|a| !a.is_test);
+        ui.horizontal(|ui| {
+            if st.applied.as_ref().is_some_and(|a| a.is_test) {
+                if primary_button(ui, &trf!("Test beenden ({} s)", "Stop test ({} s)", st.test_remaining.unwrap_or(0))).clicked() {
+                    let _ = self.tx.send(Command::Restore);
+                }
+            } else {
+                let b = ui.add_enabled_ui(!stream_profile_active, |ui| primary_button(ui, &trf!("Profil {TEST_SECONDS} Sekunden testen", "Test profile for {TEST_SECONDS} seconds"))).inner;
+                if b.clicked() {
+                    let mut t = p.clone();
+                    t.enabled = true;
+                    let _ = self.tx.send(Command::Test(t));
+                }
+            }
+            ui.label(
+                RichText::new(tr!("Änderungen speichern sich sofort. Nach dem Test kommt die alte Anzeige zurück.", "Changes save right away. After the test your old display comes back."))
+                    .size(12.5)
+                    .color(TEXT2),
+            );
+        });
+        if let Some((msg, ok)) = &self.info {
+            ui.add_space(6.0);
+            ui.label(RichText::new(msg).color(if *ok { GREEN } else { RED }));
+        }
+
+        // save or remove
+        let list = if is_game { &self.cfg.games } else { &self.cfg.profiles };
+        let dup = !p.is_fallback()
+            && list.iter().enumerate().any(|(i, o)| {
+                i != idx && o.device.eq_ignore_ascii_case(&p.device) && (!is_game || o.app_id == p.app_id)
+            });
+        if dup {
+            ui.label(RichText::new(tr!("Dieser Name ist schon vergeben.", "That name is already taken.")).color(RED));
+        } else if p.device.trim().is_empty() {
+            ui.label(RichText::new(tr!("Bitte einen Namen eingeben.", "Please enter a name.")).color(RED));
+        } else {
+            let list = if is_game { &mut self.cfg.games } else { &mut self.cfg.profiles };
+            if list[idx] != p {
+                list[idx] = p.clone();
+            }
+        }
+        if !p.is_fallback() {
+            ui.add_space(24.0);
+            let r = ui.add(egui::Button::new(RichText::new(tr!("Profil entfernen", "Remove profile")).color(RED)).frame(false));
+            if r.clicked() {
+                if is_game {
+                    self.cfg.games.remove(idx);
+                } else {
+                    self.cfg.profiles.remove(idx);
+                }
+                self.sel = Sel::Device(0);
+            }
+        }
+    }
+
+    /// Sketch: the real displays and, if used, the virtual one, to scale.
+    fn sketch_card(&mut self, ui: &mut Ui, p: &Profile) {
+        let physical: Vec<DisplayInfo> = self
+            .displays
+            .iter()
+            .filter(|d| d.attached && !d.is_parsec() && !(p.mode == ProfileMode::Virtual && p.virt_source == VirtualSource::Existing && d.monitor_id == p.virt_monitor_id && !p.virt_monitor_id.is_empty()))
+            .cloned()
+            .collect();
+        let target = if p.monitor_id.is_empty() && p.monitor_device.is_empty() {
+            physical.iter().find(|d| d.primary).map(|d| d.device.clone())
+        } else {
+            physical.iter().find(|d| (!p.monitor_id.is_empty() && d.monitor_id == p.monitor_id) || d.device == p.monitor_device).map(|d| d.device.clone())
+        };
+        group(ui, Some(tr!("Während des Streams", "While streaming")), |ui| {
+            egui::Frame::default().inner_margin(Margin::symmetric(20, 16)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 160.0), Sense::hover());
+                let painter = ui.painter();
+                if physical.is_empty() {
+                    return;
+                }
+                let virt = p.mode == ProfileMode::Virtual;
+                let min_x = physical.iter().map(|d| d.x).min().unwrap_or(0) as f32;
+                let min_y = physical.iter().map(|d| d.y).min().unwrap_or(0) as f32;
+                let max_x = physical.iter().map(|d| d.x + d.width as i32).max().unwrap_or(1) as f32;
+                let max_y = physical.iter().map(|d| d.y + d.height as i32).max().unwrap_or(1) as f32;
+                let (vw, vh) = (p.virt_width as f32, p.virt_height as f32);
+                let gap = 36.0;
+                let total_w = (max_x - min_x) + if virt { vw } else { 0.0 };
+                let total_h = (max_y - min_y).max(if virt { vh } else { 0.0 });
+                let avail = Vec2::new(rect.width() - if virt { gap } else { 0.0 }, rect.height() - 26.0);
+                let scale = (avail.x / total_w).min(avail.y / total_h).min(0.12);
+                let origin = rect.min;
+                for d in &physical {
+                    let r = Rect::from_min_size(
+                        origin + Vec2::new((d.x as f32 - min_x) * scale, (d.y as f32 - min_y) * scale),
+                        Vec2::new(d.width as f32 * scale, d.height as f32 * scale),
+                    );
+                    painter.rect_filled(r, 6.0, Color32::from_rgb(17, 17, 19));
+                    painter.rect_stroke(r, 6.0, Stroke::new(2.0_f32, BORDER), StrokeKind::Inside);
+                    let is_target = !virt && target.as_deref() == Some(d.device.as_str());
+                    if is_target {
+                        let fx = (p.width as f32 / d.width.max(1) as f32).min(1.0);
+                        let fy = (p.height as f32 / d.height.max(1) as f32).min(1.0);
+                        let inner = Rect::from_center_size(r.center(), Vec2::new((r.width() - 12.0) * fx, (r.height() - 12.0) * fy));
+                        painter.rect_filled(inner, 4.0, ACCENT.gamma_multiply(0.22));
+                        painter.rect_stroke(inner, 4.0, Stroke::new(2.0_f32, ACCENT), StrokeKind::Inside);
+                        painter.text(inner.center(), Align2::CENTER_CENTER, format!("{} × {}", p.width, p.height), FontId::new(14.0, sb()), TEXT);
+                    } else {
+                        let txt = if virt { trf!("bleibt {} × {}", "stays {} × {}", d.width, d.height) } else { tr!("unverändert", "unchanged").into() };
+                        painter.text(r.center(), Align2::CENTER_CENTER, txt, FontId::proportional(13.0), TEXT2);
+                    }
+                    painter.text(Pos2::new(r.center().x, r.bottom() + 8.0), Align2::CENTER_TOP, &d.monitor_name, FontId::proportional(12.5), TEXT3);
+                }
+                if virt {
+                    let r = Rect::from_min_size(
+                        origin + Vec2::new((max_x - min_x) * scale + gap, 0.0),
+                        Vec2::new(vw * scale, vh * scale),
+                    );
+                    painter.rect_filled(r, 6.0, ACCENT.gamma_multiply(0.22));
+                    painter.rect_stroke(r, 6.0, Stroke::new(2.0_f32, ACCENT), StrokeKind::Inside);
+                    painter.text(r.center() - Vec2::new(0.0, 8.0), Align2::CENTER_CENTER, format!("{} × {}", p.virt_width, p.virt_height), FontId::new(13.5, sb()), TEXT);
+                    let role = if p.virt_primary { tr!("Hauptbildschirm", "Main display") } else { tr!("Zusatzbildschirm", "Extra display") };
+                    painter.text(r.center() + Vec2::new(0.0, 9.0), Align2::CENTER_CENTER, role, FontId::proportional(11.5), TEXT3);
+                    painter.text(Pos2::new(r.center().x, r.bottom() + 8.0), Align2::CENTER_TOP, tr!("Virtueller Bildschirm", "Virtual display"), FontId::proportional(12.5), TEXT3);
+                }
+            });
+        });
+    }
+
+    fn resolution_group(&mut self, ui: &mut Ui, p: &mut Profile, known: Option<(u32, u32)>, is_device: bool) {
+        let attached: Vec<DisplayInfo> = self.displays.iter().filter(|d| d.attached && !d.is_parsec()).cloned().collect();
+        let resolved = attached
+            .iter()
+            .find(|d| (!p.monitor_id.is_empty() && d.monitor_id == p.monitor_id) || (!p.monitor_device.is_empty() && d.device == p.monitor_device))
+            .cloned();
+        let target = resolved.clone().or_else(|| attached.iter().find(|d| d.primary).cloned());
+        let modes = target.as_ref().map(|d| modes_for(&mut self.modes, &d.device)).unwrap_or_default();
+        let mut sizes: Vec<(u32, u32)> = Vec::new();
+        for m in &modes {
+            if !sizes.contains(&(m.width, m.height)) {
+                sizes.push((m.width, m.height));
+            }
+        }
+        let hzs: Vec<u32> = modes.iter().filter(|m| m.width == p.width && m.height == p.height).map(|m| m.hz).collect();
+        let exists = modes.is_empty() || modes.contains(&Mode { width: p.width, height: p.height, hz: p.hz });
+
+        let res_title = if p.auto_res { tr!("Ersatz-Auflösung", "Fallback resolution") } else { tr!("Auflösung", "Resolution") };
+        let res_hint = if p.auto_res { Some(tr!("Gilt, bis die Ausgabe des Geräts bekannt ist", "Used until the device's output is known")) } else { None };
+        group(ui, Some(tr!("Anzeige", "Display")), |ui| {
+            res_source_row(ui, p, known, is_device);
+            row(ui, false, tr!("Umzustellender Monitor", "Monitor to switch"), None, |ui| {
+                let current = match &resolved {
+                    Some(d) => d.label(),
+                    None => tr!("Aktueller Hauptbildschirm", "Current main display").into(),
+                };
+                egui::ComboBox::from_id_salt("monitor").width(300.0).selected_text(current).show_ui(ui, |ui| {
+                    if ui.selectable_label(resolved.is_none(), tr!("Aktueller Hauptbildschirm", "Current main display")).clicked() {
+                        p.monitor_id.clear();
+                        p.monitor_device.clear();
+                    }
+                    for d in &attached {
+                        if ui.selectable_label(resolved.as_ref().is_some_and(|r| r.device == d.device), d.label()).clicked() {
+                            p.monitor_id = d.monitor_id.clone();
+                            p.monitor_device = d.device.clone();
+                        }
+                    }
+                });
+            });
+            row(ui, false, res_title, res_hint, |ui| {
+                egui::ComboBox::from_id_salt("res").width(160.0).selected_text(format!("{} × {}", p.width, p.height)).show_ui(ui, |ui| {
+                    for &(w, h) in &sizes {
+                        if ui.selectable_label(p.width == w && p.height == h, format!("{w} × {h}")).clicked() {
+                            p.width = w;
+                            p.height = h;
+                            let hz: Vec<u32> = modes.iter().filter(|m| m.width == w && m.height == h).map(|m| m.hz).collect();
+                            if !hz.contains(&p.hz) {
+                                p.hz = hz.iter().copied().filter(|&z| z <= 60).max().or(hz.first().copied()).unwrap_or(60);
+                            }
+                        }
+                    }
+                });
+            });
+            row(ui, false, tr!("Bildwiederholrate", "Refresh rate"), None, |ui| {
+                egui::ComboBox::from_id_salt("hz").width(160.0).selected_text(format!("{} Hz", p.hz)).show_ui(ui, |ui| {
+                    for z in &hzs {
+                        ui.selectable_value(&mut p.hz, *z, format!("{z} Hz"));
+                    }
+                });
+            });
+            if !exists {
+                row_block(ui, false, |ui| {
+                    ui.label(RichText::new(tr!("Diese Kombination bietet der Monitor nicht an, also wird die nächstliegende verwendet.", "The monitor doesn't offer this combination, so the closest one is used.")).color(ORANGE));
+                });
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tr!("Nur vorübergehend: Nach dem Stream, beim Beenden und nach einem Neustart des Programms bekommt der Monitor seine alte Auflösung zurück.", "Only temporary: after the stream, on quit and after restarting the app, the monitor gets its old resolution back."))
+                .size(12.5)
+                .color(TEXT2),
+        );
+    }
+
+    fn virtual_groups(&mut self, ui: &mut Ui, p: &mut Profile, st: &Status, known: Option<(u32, u32)>, is_device: bool) {
+        let candidates: Vec<DisplayInfo> = self.displays.iter().filter(|d| !d.primary && !d.is_parsec()).cloned().collect();
+        group(ui, Some(tr!("Anzeige", "Display")), |ui| {
+            res_source_row(ui, p, known, is_device);
+            row(ui, false, tr!("Quelle des virtuellen Bildschirms", "Virtual display source"), None, |ui| {
+                let parsec_label = if st.parsec_installed { tr!("Parsec VDD (installiert)", "Parsec VDD (installed)") } else { tr!("Parsec VDD (nicht installiert)", "Parsec VDD (not installed)") };
+                let cur = match p.virt_source {
+                    VirtualSource::Parsec => parsec_label,
+                    VirtualSource::Existing => tr!("Vorhandener Bildschirm", "Existing display"),
+                };
+                egui::ComboBox::from_id_salt("source").width(240.0).selected_text(cur).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut p.virt_source, VirtualSource::Parsec, parsec_label);
+                    ui.selectable_value(&mut p.virt_source, VirtualSource::Existing, tr!("Vorhandener Bildschirm (Treiber oder HDMI-Dummy)", "Existing display (driver or HDMI dummy)"));
+                });
+            });
+            match p.virt_source {
+                VirtualSource::Parsec if !st.parsec_installed => {
+                    row_block(ui, false, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(tr!("Der Treiber fehlt noch.", "The driver isn't installed yet.")).color(ORANGE));
+                            ui.hyperlink_to(tr!("Download und Anleitung", "Download and guide"), parsec::DOWNLOAD_URL);
+                            ui.label(RichText::new(tr!("Freeware von Parsec, nicht quelloffen und nicht Teil dieses Programms.", "Freeware by Parsec, not open source and not part of this app.")).size(12.5).color(TEXT2));
+                        });
+                    });
+                }
+                VirtualSource::Existing => {
+                    row(ui, false, tr!("Bildschirm für den Stream", "Display to stream"), Some(tr!("Virtueller Treiber (z. B. „Virtual Display Driver“) oder HDMI-Dummy", "A virtual driver (e.g. “Virtual Display Driver”) or an HDMI dummy")), |ui| {
+                        let cur = candidates
+                            .iter()
+                            .find(|d| (!p.virt_monitor_id.is_empty() && d.monitor_id == p.virt_monitor_id) || d.device == p.virt_monitor_device)
+                            .map(|d| d.label())
+                            .unwrap_or_else(|| tr!("Bitte wählen", "Please choose").into());
+                        egui::ComboBox::from_id_salt("virt_mon").width(260.0).selected_text(cur).show_ui(ui, |ui| {
+                            for d in &candidates {
+                                let mut label = d.label();
+                                if !d.attached {
+                                    label.push_str(tr!(" (deaktiviert)", " (disabled)"));
+                                }
+                                if ui.selectable_label(d.monitor_id == p.virt_monitor_id, label).clicked() {
+                                    p.virt_monitor_id = d.monitor_id.clone();
+                                    p.virt_monitor_device = d.device.clone();
+                                }
+                            }
+                        });
+                    });
+                }
+                _ => {}
+            }
+            row_block(ui, false, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(if p.auto_res { tr!("Ersatz-Auflösung, bis etwas erkannt ist", "Fallback until something is detected") } else { tr!("Auflösung", "Resolution") });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(egui::DragValue::new(&mut p.virt_height).range(360..=4320).speed(8.0));
+                        ui.label(RichText::new("×").color(TEXT2));
+                        ui.add(egui::DragValue::new(&mut p.virt_width).range(640..=7680).speed(8.0));
+                        ui.label(RichText::new(tr!("Eigene:", "Custom:")).color(TEXT2));
+                    });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for (name, w, h) in PRESETS {
+                        let sel = p.virt_width == *w && p.virt_height == *h;
+                        if chip(ui, sel, &format!("{name}  {w} × {h}")).clicked() {
+                            p.virt_width = *w;
+                            p.virt_height = *h;
+                        }
+                    }
+                });
+            });
+            row(ui, false, tr!("Bildwiederholrate", "Refresh rate"), None, |ui| {
+                egui::ComboBox::from_id_salt("vhz").width(120.0).selected_text(format!("{} Hz", p.virt_hz)).show_ui(ui, |ui| {
+                    for z in HZ_CHOICES {
+                        ui.selectable_value(&mut p.virt_hz, *z, format!("{z} Hz"));
+                    }
+                });
+            });
+            if p.virt_source == VirtualSource::Parsec && st.parsec_installed {
+                row(ui, false, tr!("Auflösung fehlt im Treiber?", "Resolution missing in driver?"), Some(tr!("Trägt sie in den Treiber ein (fragt nach Administratorrechten).", "Adds it to the driver (asks for admin rights).")), |ui| {
+                    let can = st.applied.is_none();
+                    if ui.add_enabled(can, egui::Button::new(tr!("Im Treiber eintragen", "Add to driver")).fill(ELEV).corner_radius(7)).clicked() {
+                        self.info = Some(match parsec::register_custom_resolution(p.virt_width, p.virt_height, p.virt_hz) {
+                            Ok(m) => (m, true),
+                            Err(e) => (e, false),
+                        });
+                    }
+                });
+            }
+        });
+
+        group(ui, Some(tr!("Verhalten", "Behaviour")), |ui| {
+            row(ui, true, tr!("Zum Hauptbildschirm machen", "Make it the main display"), Some(tr!("Damit Spiele direkt auf dem virtuellen Bildschirm starten", "So games start right on the virtual display")), |ui| {
+                toggle(ui, &mut p.virt_primary);
+            });
+            row(ui, false, tr!("Spielfenster dorthin verschieben", "Move the game window there"), Some(&trf!("Das gestreamte Spiel von selbst, andere Fenster mit {}", "The streamed game on its own, other windows with {}", winutil::hotkey_text())), |ui| {
+                toggle(ui, &mut p.virt_move_windows);
+            });
+            row(ui, false, tr!("Vorschaufenster beim Stream öffnen", "Open preview while streaming"), Some(tr!("Zeigt den virtuellen Bildschirm als Fenster auf deinem Monitor", "Shows the virtual display in a window on your monitor")), |ui| {
+                toggle(ui, &mut p.virt_viewer);
+            });
+        });
+    }
+
+    // ------------------------------------------------------------- add game
+
+    fn add_game_view(&mut self, ui: &mut Ui, st: &Status) {
+        Self::header(ui, tr!("Spiel hinzufügen", "Add game"), tr!("Dieses Spiel bekommt beim Start über Remote Play eine eigene Einstellung.", "This game gets its own settings when started via Remote Play."), |_| {});
+        ui.add_space(12.0);
+        if self.installed.is_none() {
+            self.installed = Some(st.steam_dir.as_ref().map(|d| crate::steam::installed_games(std::path::Path::new(d))).unwrap_or_default());
+        }
+        ui.add(egui::TextEdit::singleline(&mut self.game_search).hint_text(tr!("Suchen …", "Search …")).desired_width(f32::INFINITY));
+        let q = self.game_search.trim().to_lowercase();
+        let mut add: Option<(String, String)> = None;
+
+        let recent: Vec<(String, String)> = st.recent_games.iter().filter(|(_, n)| q.is_empty() || n.to_lowercase().contains(&q)).cloned().collect();
+        if !recent.is_empty() {
+            group(ui, Some(tr!("Zuletzt per Remote Play gestartet", "Recently started via Remote Play")), |ui| {
+                for (i, (id, name)) in recent.iter().enumerate() {
+                    let exists = self.cfg.has_game(id, name);
+                    row(ui, i == 0, name, Some(&format!("App {id}")), |ui| {
+                        if exists {
+                            ui.label(RichText::new(tr!("Vorhanden", "Added")).color(TEXT2));
+                        } else if secondary_button(ui, tr!("Hinzufügen", "Add")).clicked() {
+                            add = Some((id.clone(), name.clone()));
+                        }
+                    });
+                }
+            });
+        }
+        let installed: Vec<(String, String)> = self
+            .installed
+            .as_ref()
+            .map(|v| v.iter().filter(|(_, n)| q.is_empty() || n.to_lowercase().contains(&q)).cloned().collect())
+            .unwrap_or_default();
+        group(ui, Some(tr!("Installierte Spiele", "Installed games")), |ui| {
+            if installed.is_empty() {
+                row_block(ui, true, |ui| {
+                    ui.label(RichText::new(tr!("Keine passenden Spiele gefunden.", "No matching games.")).color(TEXT2));
+                });
+            }
+            for (i, (id, name)) in installed.iter().enumerate() {
+                let exists = self.cfg.has_game(id, name);
+                row(ui, i == 0, name, None, |ui| {
+                    if exists {
+                        ui.label(RichText::new(tr!("Vorhanden", "Added")).color(TEXT2));
+                    } else if secondary_button(ui, tr!("Hinzufügen", "Add")).clicked() {
+                        add = Some((id.clone(), name.clone()));
+                    }
+                });
+            }
+        });
+        group(ui, Some(tr!("Andere Anwendung", "Other app")), |ui| {
+            row_block(ui, true, |ui| {
+                ui.label(RichText::new(tr!("Für Nicht-Steam-Spiele: der Name, wie er im Protokoll bei „Spiel erkannt“ steht.", "For non-Steam games: the name exactly as the log shows it under “Game detected”.")).size(12.5).color(TEXT2));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.manual_game).hint_text(tr!("Name der Anwendung", "App name")).desired_width(320.0));
+                    let name = self.manual_game.trim().to_string();
+                    let ok = !name.is_empty() && !self.cfg.has_game("", &name);
+                    if ui.add_enabled(ok, egui::Button::new(tr!("Hinzufügen", "Add")).fill(ELEV).corner_radius(8)).clicked() {
+                        add = Some((String::new(), name));
+                        self.manual_game.clear();
+                    }
+                });
+            });
+        });
+        if let Some((id, name)) = add {
+            self.cfg.games.push(Profile::new_game(&id, &name));
+            self.sel = Sel::Game(self.cfg.games.len() - 1);
+            self.game_search.clear();
+        }
+    }
+
+    // ------------------------------------------------------------- settings
+
+    fn settings_view(&mut self, ui: &mut Ui, st: &Status) {
+        Self::header(ui, tr!("Einstellungen", "Settings"), tr!("So verhält sich das Programm", "How the app behaves"), |_| {});
+        ui.add_space(8.0);
+        let mut autostart = self.autostart;
+        let mut set_auto = false;
+        group(ui, Some(tr!("Allgemein", "General")), |ui| {
+            row(ui, true, tr!("Mit Windows starten", "Start with Windows"), Some(tr!("Startet bei der Anmeldung, unsichtbar im Infobereich", "Starts when you sign in, hidden in the notification area")), |ui| {
+                if toggle(ui, &mut autostart).changed() {
+                    set_auto = true;
+                }
+            });
+            row(ui, false, tr!("Minimiert starten", "Start minimized"), Some(tr!("Beim Programmstart kein Fenster, nur das Symbol im Infobereich (unten rechts)", "No window at startup, just the icon in the notification area (bottom right)")), |ui| {
+                toggle(ui, &mut self.cfg.start_minimized);
+            });
+            row(ui, false, tr!("Tastenkürzel für den virtuellen Bildschirm", "Virtual display shortcut"), Some(&trf!("{} schiebt das aktive Fenster dorthin. Gilt nach einem Neustart des Programms.", "{} moves the active window there. Takes effect after restarting the app.", winutil::hotkey_text())), |ui| {
+                toggle(ui, &mut self.cfg.hotkey_enabled);
+            });
+        });
+        if set_auto {
+            match config::set_autostart(autostart) {
+                Ok(()) => self.autostart = autostart,
+                Err(e) => crate::logger::log(trf!("Autostart konnte nicht geändert werden: {e}", "Couldn't change autostart: {e}")),
+            }
+        }
+        group(ui, Some(tr!("Vorschau des virtuellen Bildschirms", "Virtual display preview")), |ui| {
+            row(ui, true, tr!("Bildrate der Vorschau", "Preview frame rate"), Some(tr!("Nur für das Vorschaufenster: Mehr ist flüssiger, kostet aber Leistung. Auf den Stream hat das keinen Einfluss.", "Preview window only: higher is smoother but costs performance. It doesn't affect the stream.")), |ui| {
+                ui.add(egui::Slider::new(&mut self.cfg.viewer_fps, 5..=60));
+            });
+        });
+        let mut refresh = false;
+        group(ui, Some("Status"), |ui| {
+            row(ui, true, "Steam", st.steam_dir.as_deref(), |ui| {
+                let (c, t) = if st.steam_dir.is_some() { (GREEN, tr!("gefunden", "found")) } else { (RED, tr!("nicht gefunden", "not found")) };
+                ui.label(RichText::new(t).color(c));
+            });
+            row(ui, false, "Parsec VDD", Some(tr!("Treiber für den Modus „Virtueller Bildschirm“ (Quelle Parsec)", "Driver for “Virtual display” mode (Parsec source)")), |ui| {
+                if st.parsec_installed {
+                    ui.label(RichText::new(tr!("installiert", "installed")).color(GREEN));
+                } else {
+                    ui.hyperlink_to(tr!("nicht installiert: Download", "not installed: download"), parsec::DOWNLOAD_URL);
+                }
+            });
+            for d in self.displays.iter().filter(|d| d.attached) {
+                let hint = format!("{} × {} @ {} Hz, Position {} / {}", d.width, d.height, d.hz, d.x, d.y);
+                row(ui, false, &d.label(), Some(&hint), |_| {});
+            }
+            row(ui, false, tr!("Angeschlossene Bildschirme neu einlesen", "Rescan displays"), Some(tr!("Nach dem Anschließen oder Abstecken eines Monitors", "After plugging in or unplugging a monitor")), |ui| {
+                if secondary_button(ui, tr!("Aktualisieren", "Refresh")).clicked() {
+                    refresh = true;
+                }
+            });
+        });
+        if refresh {
+            self.refresh_displays();
+        }
+        let mut restart_guide = false;
+        group(ui, Some(tr!("Programm", "App")), |ui| {
+            row(ui, true, tr!("Einrichtungs-Assistent", "Setup assistant"), Some(tr!("Führt Schritt für Schritt durch die Einrichtung", "Walks you through setup step by step")), |ui| {
+                if secondary_button(ui, tr!("Starten", "Start")).clicked() {
+                    restart_guide = true;
+                }
+            });
+            row(ui, false, tr!("Einstellungsordner", "Settings folder"), Some(tr!("Enthält config.json (Profile) und log.txt (Protokoll)", "Holds config.json (profiles) and log.txt (log)")), |ui| {
+                if secondary_button(ui, tr!("Öffnen", "Open")).clicked() {
+                    winutil::shell_open(&config::app_dir().display().to_string());
+                }
+            });
+            row(ui, false, tr!("Programm beenden", "Quit app"), Some(tr!("Stellt die alte Anzeige wieder her und beendet das Programm samt Tray-Symbol", "Restores the original display, then closes the app and its tray icon")), |ui| {
+                if ui.add(egui::Button::new(RichText::new(tr!("Beenden", "Quit")).color(RED)).fill(ELEV).corner_radius(8)).clicked() {
+                    exit_app(&self.tx);
+                }
+            });
+        });
+        if restart_guide {
+            self.start_guide();
+            return;
+        }
+        group(ui, Some(tr!("Lizenz", "License")), |ui| {
+            row_block(ui, true, |ui| {
+                ui.label(RichText::new(format!("{APP_TITLE} {}", env!("CARGO_PKG_VERSION"))).family(sb()));
+                ui.label(
+                    RichText::new(
+                        tr!(
+                            "Freie Software unter der GNU General Public License, Version 3 oder später, ohne jede Gewährleistung. Die verwendeten Bibliotheken stehen unter MIT, Apache 2.0 und weiteren GPL-kompatiblen Lizenzen. Details: THIRD-PARTY-LICENSES.txt im Programmordner.",
+                            "Free software under the GNU General Public License, version 3 or later, with no warranty. The libraries it uses are under MIT, Apache 2.0 and other GPL-compatible licenses. Details: THIRD-PARTY-LICENSES.txt in the program folder."
+                        ),
+                    )
+                    .size(12.5)
+                    .color(TEXT2),
+                );
+                ui.hyperlink_to(tr!("GNU GPL v3 lesen", "Read the GNU GPL v3"), "https://www.gnu.org/licenses/gpl-3.0.html");
+            });
+        });
+    }
+
+    // ------------------------------------------------------------- help
+
+    fn help_view(&mut self, ui: &mut Ui) {
+        Self::header(ui, tr!("Hilfe", "Help"), tr!("Kurz erklärt, und was tun, wenn etwas hakt", "The short version, and what to do when something's off"), |_| {});
+        ui.add_space(8.0);
+
+        group(ui, Some(tr!("So funktioniert es", "How it works")), |ui| {
+            let steps: [(&str, &str); 4] = [
+                (
+                    tr!("Gerät einschalten", "Turn on a device"),
+                    tr!(
+                        "Links unter „Geräte“ das Gerät wählen und „Bei Stream anwenden“ einschalten. Geräte, zu denen Steam schon gestreamt hat, stehen dort bereits.",
+                        "Pick the device under “Devices” on the left and switch on “Use when streaming”. Devices Steam has already streamed to are listed there."
+                    ),
+                ),
+                (
+                    tr!("Stream starten", "Start a stream"),
+                    tr!(
+                        "Starte am Gerät ein Spiel über Steam Remote Play. Ein bis zwei Sekunden später läuft dein PC in der neuen Auflösung.",
+                        "Start a game on the device via Steam Remote Play. A second or two later your PC runs at the new resolution."
+                    ),
+                ),
+                (
+                    tr!("Stream beenden", "End the stream"),
+                    tr!(
+                        "Sobald der Stream endet, bekommt der PC seine alte Auflösung zurück. Das passiert auch beim Beenden des Programms und beim nächsten Start nach einem Absturz.",
+                        "As soon as the stream ends, the PC gets its old resolution back. The same happens when you quit the app, and on the next start after a crash."
+                    ),
+                ),
+                (
+                    tr!("Im Hintergrund", "In the background"),
+                    tr!(
+                        "Schließt du das Fenster, läuft das Programm im Infobereich unten rechts weiter. Rechtsklick auf das Symbol zeigt Pause, Wiederherstellen und Beenden.",
+                        "Closing the window keeps the app running in the notification area (bottom right). Right-click the icon for pause, restore and quit."
+                    ),
+                ),
+            ];
+            for (i, (title, text)) in steps.iter().enumerate() {
+                row_block(ui, i == 0, |ui| {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                        ui.painter().circle_filled(r.center(), 12.0, ACCENT);
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, (i + 1).to_string(), FontId::new(13.0, sb()), Color32::WHITE);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(RichText::new(*title).family(sb()));
+                            ui.label(RichText::new(*text).size(13.0).color(TEXT2));
+                        });
+                    });
+                });
+            }
+        });
+
+        group(ui, Some(tr!("Die zwei Modi", "The two modes")), |ui| {
+            row_block(ui, true, |ui| {
+                ui.label(RichText::new(tr!("Auflösung ändern", "Change resolution")).family(sb()));
+                ui.label(
+                    RichText::new(tr!(
+                        "Dein Monitor läuft während des Streams in der Auflösung des Geräts. Das klappt mit jedem PC und braucht keine Zusatzsoftware. Nebenbei am Monitor arbeiten ist in der Zeit unbequem, weil das Bild anders aussieht.",
+                        "Your monitor runs at the device's resolution during the stream. It works on any PC and needs nothing extra. Using the monitor for other things meanwhile is awkward, because the picture looks different."
+                    ))
+                    .size(13.0)
+                    .color(TEXT2),
+                );
+            });
+            row_block(ui, false, |ui| {
+                ui.label(RichText::new(tr!("Virtueller Bildschirm", "Virtual display")).family(sb()));
+                ui.label(
+                    RichText::new(tr!(
+                        "Steam streamt einen zusätzlichen Bildschirm, den es nur im Computer gibt. Dein Monitor bleibt unverändert, und ein Vorschaufenster zeigt dir den Stream. Dafür brauchst du den kostenlosen Treiber Parsec VDD, einen anderen virtuellen Treiber oder einen HDMI-Dummy-Stecker.",
+                        "Steam streams an extra display that only exists inside the PC. Your monitor stays as it is, and a preview window shows you the stream. You need the free Parsec VDD driver, another virtual display driver, or an HDMI dummy plug."
+                    ))
+                    .size(13.0)
+                    .color(TEXT2),
+                );
+            });
+        });
+
+        group(ui, Some(tr!("Häufige Fragen", "Common questions")), |ui| {
+            let faq: [(&str, &str); 7] = [
+                (
+                    tr!("Beim Stream passiert nichts.", "Nothing happens when I stream."),
+                    tr!(
+                        "Prüfe im Gerät, ob „Bei Stream anwenden“ eingeschaltet ist und ob der Name genau so heißt wie in Steam. Im Infobereich darf „Automatische Umstellung pausieren“ nicht aktiv sein. Unter „Protokoll“ siehst du, ob der Stream erkannt wurde.",
+                        "Check that “Use when streaming” is on for the device and that the name matches Steam exactly. “Pause automatic switching” in the tray menu must be off. The Log page shows whether the stream was detected."
+                    ),
+                ),
+                (
+                    tr!("Am Fernseher stimmt die Auflösung nicht.", "The resolution is wrong on my TV."),
+                    tr!(
+                        "Stell im Gerät die Auflösung auf „Wie das Gerät“. Dann übernimmt das Programm, was das Deck gerade ausgibt. Im Protokoll steht dazu „gibt jetzt … aus“.",
+                        "Set the device's resolution to “Match device”. The app then uses whatever the Deck is outputting. The log shows a line like “now outputs …”."
+                    ),
+                ),
+                (
+                    tr!("Nach einem Absturz ist die Auflösung falsch.", "The resolution is wrong after a crash."),
+                    tr!(
+                        "Starte das Programm einfach neu, es setzt die alte Anzeige beim Start zurück. Im Modus „Auflösung ändern“ reicht notfalls auch ein Neustart von Windows, weil die Änderung nicht dauerhaft gespeichert wird.",
+                        "Just start the app again; it restores the old display on startup. In “Change resolution” mode a Windows restart also does it, because the change is never saved permanently."
+                    ),
+                ),
+                (
+                    tr!("Ein Spiel startet auf dem falschen Bildschirm.", "A game opens on the wrong display."),
+                    tr!(
+                        "Im Modus „Virtueller Bildschirm“ hilft „Zum Hauptbildschirm machen“. Einzelne Fenster schiebst du mit Strg + Alt + Umschalt + V hinüber.",
+                        "In “Virtual display” mode, turn on “Make it the main display”. Move single windows across with Ctrl + Alt + Shift + V."
+                    ),
+                ),
+                (
+                    tr!("Die gewünschte Auflösung fehlt.", "The resolution I want isn't listed."),
+                    tr!(
+                        "Die Liste kommt vom Monitor bzw. Grafiktreiber. Bei Parsec VDD kannst du mit „Im Treiber eintragen“ eine eigene hinzufügen. Für den Monitor geht das über die Software der Grafikkarte.",
+                        "The list comes from the monitor and graphics driver. With Parsec VDD you can add your own via “Add to driver”. For a monitor, use your graphics card's control panel."
+                    ),
+                ),
+                (
+                    tr!("Ein Spiel soll eine andere Auflösung bekommen.", "One game should get a different resolution."),
+                    tr!(
+                        "Unter „Spiele“ ein Spielprofil anlegen. Es gilt immer, wenn dieses Spiel über Remote Play startet, und hat Vorrang vor dem Geräteprofil.",
+                        "Add a game profile under “Games”. It applies whenever that game starts via Remote Play and takes priority over the device profile."
+                    ),
+                ),
+                (
+                    tr!("Wo liegen meine Einstellungen?", "Where are my settings stored?"),
+                    tr!(
+                        "In %APPDATA%\\SteamPlay Screen Changer: config.json enthält die Profile, log.txt das Protokoll. Unter Einstellungen öffnet „Öffnen“ den Ordner.",
+                        "In %APPDATA%\\SteamPlay Screen Changer: config.json holds the profiles, log.txt the log. Settings → “Open” takes you there."
+                    ),
+                ),
+            ];
+            for (i, (q, a)) in faq.iter().enumerate() {
+                row_block(ui, i == 0, |ui| {
+                    egui::CollapsingHeader::new(RichText::new(*q).size(14.0))
+                        .id_salt(("faq", i))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(*a).size(13.0).color(TEXT2));
+                        });
+                });
+            }
+        });
+
+        group(ui, Some(tr!("Weiterhelfen", "More help")), |ui| {
+            row(ui, true, tr!("Anleitung und Quellcode", "Guide and source code"), Some("github.com/Sok00/SteamPlay-Screen-Changer"), |ui| {
+                if secondary_button(ui, tr!("Öffnen", "Open")).clicked() {
+                    winutil::shell_open(PROJECT_URL);
+                }
+            });
+            row(ui, false, tr!("Fehler melden", "Report a problem"), Some(tr!("Am besten mit dem Inhalt der Logdatei", "Ideally with the contents of the log file")), |ui| {
+                if secondary_button(ui, tr!("Öffnen", "Open")).clicked() {
+                    winutil::shell_open(&format!("{PROJECT_URL}/issues"));
+                }
+            });
+            row(ui, false, tr!("Einrichtungs-Assistent", "Setup assistant"), None, |ui| {
+                if secondary_button(ui, tr!("Starten", "Start")).clicked() {
+                    self.start_guide();
+                }
+            });
+        });
+    }
+
+    fn log_view(&mut self, ui: &mut Ui) {
+        Self::header(ui, tr!("Protokoll", "Log"), tr!("Was erkannt und geändert wurde, neueste Einträge oben", "What was detected and changed, newest first"), |ui| {
+            if secondary_button(ui, tr!("Logdatei öffnen", "Open log file")).clicked() {
+                winutil::shell_open(&config::log_path().display().to_string());
+            }
+        });
+        ui.add_space(8.0);
+        group(ui, None, |ui| {
+            egui::Frame::default().inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for line in crate::logger::snapshot().iter().rev() {
+                    ui.label(RichText::new(line).monospace().color(TEXT3));
+                }
+            });
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.first_frame {
+            self.first_frame = false;
+            if self.start_hidden {
+                winutil::hide_main();
+            }
+        }
+        // Close = hide to the tray
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            winutil::hide_main();
+        }
+        if self.displays_at.elapsed() > Duration::from_secs(5) && winutil::main_visible() {
+            self.refresh_displays();
+        }
+
+        let st = self.shared.lock().unwrap().clone();
+        self.sync_config(&st);
+
+        if !self.cfg.onboarded && self.sel != Sel::Guide {
+            self.sel = Sel::Welcome;
+        }
+        let full_page = matches!(self.sel, Sel::Welcome | Sel::Guide);
+        if full_page {
+            egui::CentralPanel::default().frame(egui::Frame::default().fill(BG)).show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    let w = ui.available_width().min(720.0);
+                    let side = ((ui.available_width() - w) / 2.0).max(0.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(side);
+                        ui.vertical(|ui| {
+                            ui.set_width(w);
+                            ui.add_space(36.0);
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            if self.sel == Sel::Welcome {
+                                self.welcome_view(ui, &st);
+                            } else {
+                                self.guide_view(ui, &st);
+                            }
+                            ui.add_space(36.0);
+                        });
+                    });
+                });
+            });
+            self.sync_config(&st);
+            return;
+        }
+
+        egui::SidePanel::left("sidebar")
+            .exact_width(272.0)
+            .resizable(false)
+            .frame(egui::Frame::default().fill(SIDEBAR).inner_margin(Margin::same(12)).stroke(Stroke::new(1.0_f32, Color32::from_rgb(35, 35, 38))))
+            .show(ctx, |ui| self.sidebar(ui, &st));
+
+        egui::CentralPanel::default().frame(egui::Frame::default().fill(BG)).show(ctx, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                egui::Frame::default().inner_margin(Margin { left: 40, right: 40, top: 28, bottom: 40 }).show(ui, |ui| {
+                    ui.set_max_width(ui.available_width().min(900.0));
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    match self.sel {
+                        Sel::Device(i) => self.profile_view(ui, &st, false, i),
+                        Sel::Game(i) => self.profile_view(ui, &st, true, i),
+                        Sel::AddGame => self.add_game_view(ui, &st),
+                        Sel::Settings => self.settings_view(ui, &st),
+                        Sel::Log => self.log_view(ui),
+                        Sel::Help => self.help_view(ui),
+                        Sel::Welcome | Sel::Guide => {}
+                    }
+                });
+            });
+        });
+        self.sync_config(&st);
+
+        if st.applied.is_some() || st.stream_active {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+}

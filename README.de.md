@@ -1,0 +1,141 @@
+<p align="center">
+  <img src="assets/generated/icon-256.png" width="112" alt="Icon von SteamPlay Screen Changer">
+</p>
+
+<h1 align="center">SteamPlay Screen Changer</h1>
+
+<p align="center">
+  Stellt deinen PC auf die passende Auflösung um, solange Steam Remote Play auf ein anderes Gerät streamt, und setzt danach alles zurück.
+</p>
+
+<p align="center">
+  <a href="https://github.com/Sok00/SteamPlay-Screen-Changer/releases/latest"><img alt="Neueste Version" src="https://img.shields.io/github/v/release/Sok00/SteamPlay-Screen-Changer?label=Version"></a>
+  <img alt="Windows 10 und 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white">
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?logo=rust&logoColor=white">
+  <a href="LICENSE"><img alt="Lizenz GPL-3.0-or-later" src="https://img.shields.io/badge/Lizenz-GPL--3.0--or--later-blue"></a>
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> · <b>Deutsch</b> · <a href="https://sok00.github.io/SteamPlay-Screen-Changer/de.html">Webseite</a>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/device1-de.png" width="760" alt="Geräteeinstellungen für ein Steam Deck, Auflösung „Wie das Gerät“">
+</p>
+
+## Download
+
+Die Dateien gibt es in der [neuesten Version](https://github.com/Sok00/SteamPlay-Screen-Changer/releases/latest):
+
+| Datei | Was es ist |
+|---|---|
+| `SteamPlay-Screen-Changer-<Version>-Setup.exe` | Installer mit Startmenü-Eintrag, wahlweise Autostart, und Deinstallation |
+| `SteamPlay-Screen-Changer-<Version>-Portable.zip` | Das Programm ohne Installer: entpacken und starten |
+| Source code (zip / tar.gz) | Den Quellcode hängt GitHub an jede Version an |
+| `SHA256SUMS.txt` | Prüfsummen der Dateien oben |
+
+Der Installer richtet das Programm standardmäßig für alle Benutzer unter `Programme` ein und fragt dafür nach Adminrechten. Auf der ersten Seite kannst du stattdessen „Nur für mich“ wählen, dann braucht er keine. Das Programm selbst läuft immer ohne Adminrechte. Auf einem deutschen Windows ist die Oberfläche deutsch, sonst englisch.
+
+## Was es macht
+
+Steam Remote Play überträgt, was dein PC anzeigt. Läuft der PC mit 2560 × 1440 und das Steam Deck zeigt 1280 × 800, wird das Bild verkleinert, und es entstehen schwarze Balken. SteamPlay Screen Changer erkennt den Stream und stellt die Anzeige um, solange er läuft.
+
+Für jedes Gerät (zum Beispiel `steamdeck`) legst du ein Profil an und wählst einen von zwei Modi:
+
+| Modus | Während des Streams | Dein Monitor |
+|---|---|---|
+| **Auflösung ändern** | Der gewählte Monitor wechselt auf die Auflösung des Profils, z. B. 1280 × 800 bei 60 Hz | wird umgestellt |
+| **Virtueller Bildschirm** | Ein zusätzlicher Bildschirm, den es nur im Computer gibt, wird Hauptbildschirm, und Spiele starten dort. Ein Vorschaufenster zeigt ihn auf deinem echten Monitor. | bleibt, wie er ist |
+
+Außerdem:
+
+- **Wie das Gerät**: Die Auflösung folgt dem, was das Gerät gerade ausgibt. Ein Steam Deck in der Hand meldet 1280 × 800, am Fernseher vielleicht 1920 × 1080. Steckst du es mitten im Stream um, zieht die Auflösung nach.
+- **Spielprofile**: Ein einzelnes Spiel kann eigene Einstellungen bekommen. Sie haben Vorrang vor dem Geräteprofil.
+- **Sicher zurück**: Die alte Anzeige kommt zurück, wenn der Stream endet, wenn du das Programm beendest und beim nächsten Start nach einem Absturz. Im Modus „Auflösung ändern“ wird nichts dauerhaft gespeichert, also hilft notfalls auch ein Neustart von Windows.
+- **Testen**: Ein Profil lässt sich 20 Sekunden lang ausprobieren. Danach stellt das Programm selbst zurück.
+- **Läuft im Hintergrund**: Schließt du das Fenster, bleibt das Programm im Infobereich. Rechtsklick auf das Symbol zeigt Pause, Wiederherstellen und Beenden.
+- **Hilfe eingebaut**: Willkommensbildschirm, Einrichtungs-Assistent in vier Schritten, (i)-Erklärungen neben den Einstellungen und eine Hilfe-Seite.
+
+## Erste Schritte
+
+1. Programm installieren und starten. Beim ersten Start öffnet sich der Einrichtungs-Assistent.
+2. Gerät wählen. Geräte, zu denen Steam schon gestreamt hat, tauchen von selbst auf. Der Name muss so lauten wie in Steam, z. B. `steamdeck`.
+3. Modus und Auflösung wählen. Für ein Steam Deck ist „Wie das Gerät“ am einfachsten.
+4. Am Gerät ein Spiel über Steam Remote Play starten. Etwa zwei Sekunden später läuft dein PC in der neuen Auflösung.
+
+<p align="center">
+  <img src="docs/screenshots/welcome-de.png" width="380" alt="Willkommensbildschirm">
+  <img src="docs/screenshots/help-de.png" width="380" alt="Hilfe-Seite">
+</p>
+
+## Virtueller Bildschirm
+
+Für den Modus „Virtueller Bildschirm“ gibt es zwei Quellen:
+
+1. **Parsec VDD**: Der Bildschirm existiert nur während des Streams. Dafür muss der [Parsec Virtual Display Driver](https://github.com/nomi-san/parsec-vdd) separat installiert sein. Der Treiber ist Freeware von Parsec, nicht quelloffen und kein Teil dieses Programms. Das Programm spricht ihn nur über seine Geräteschnittstelle an. Stürzt das Programm ab, entfernt der Treiber den virtuellen Bildschirm von selbst. Fehlt eine Auflösung, trägt „Im Treiber eintragen“ sie ein (fragt nach Adminrechten).
+2. **Vorhandener Bildschirm**: ein Bildschirm, der schon da ist, etwa vom quelloffenen [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (MIT) oder von einem HDMI-Dummy-Stecker. Er wird für den Stream eingeschaltet, danach kommt die alte Anordnung zurück.
+
+Optionen pro Profil:
+
+- **Zum Hauptbildschirm machen** (empfohlen): Windows öffnet neue Spiele dort, und sie landen so im Stream.
+- **Spielfenster dorthin verschieben**: Das Fenster, das Steam für das Spiel meldet, wandert auf den virtuellen Bildschirm.
+- **Vorschaufenster beim Stream öffnen**: zeigt den virtuellen Bildschirm in einem Fenster auf deinem echten Monitor. Fährst du mit der Maus darüber, erscheinen „Im Vordergrund“, „50 %“ und „100 %“. Rechtsklick oder Doppelklick schaltet „Im Vordergrund“ ebenfalls um. Die Bildrate der Vorschau unter Einstellungen gilt nur für dieses Fenster, nicht für den Stream.
+- **Strg + Alt + Umschalt + V** schiebt das aktive Fenster auf den virtuellen Bildschirm.
+
+<p align="center">
+  <img src="docs/screenshots/device2-de.png" width="760" alt="Geräteprofil im Modus „Virtueller Bildschirm“">
+</p>
+
+## So wird der Stream erkannt
+
+Das Programm liest die Steam-Logdateien (`Steam\logs\streaming_log.txt` und `remote_connections.txt`) und prüft den Streaming-Port (UDP 27031). Es achtet auf diese Zeilen:
+
+- Start: `Streaming started to <Gerät> at <IP>`
+- Spiel: `Game: <Name> (<AppID>)` oder `Adding process … for gameID …`
+- Ausgabegröße des Geräts: `CLIENT: Video size: …, output size: 1280x800`
+- Ende: Der Streaming-Port schließt, der Videostream steht länger als 8 Sekunden auf `NONE`, oder Steam wird beendet.
+
+Steam startet den Stream gleichzeitig mit dem Spiel. Die Umstellung passiert deshalb etwa zwei Sekunden nach dem Spielstart, aber bevor das Spielfenster erscheint.
+
+Einstellungen und Protokoll liegen in `%APPDATA%\SteamPlay Screen Changer` (`config.json`, `log.txt` und, solange eine Änderung aktiv ist, `restore_state.json`).
+
+## Selbst bauen
+
+Voraussetzungen: [Rust](https://rustup.rs) (stable) und die Visual Studio Build Tools mit dem C++-Workload.
+
+```powershell
+cargo build --release
+# Ergebnis: target\release\SteamPlayScreenChanger.exe
+cargo test
+```
+
+Die `.exe` braucht keine weiteren Dateien. Für Installer und Portable-ZIP brauchst du zusätzlich [Inno Setup 6](https://jrsoftware.org/isinfo.php) und Python 3:
+
+```powershell
+powershell -File tools\build-release.ps1
+# Ergebnis: dist\  (Setup.exe, Portable.zip, SHA256SUMS.txt)
+```
+
+Das Skript erzeugt auch `THIRD-PARTY-LICENSES.txt` neu und prüft, dass kein Pfad aus deinem Benutzerordner in der `.exe` landet.
+
+Die Icons sind SVG-Dateien in `assets/` (`icon.svg`, `icon-small.svg` für 16 bis 32 px, `setup.svg`). Nach einer Änderung erzeugt dieser Befehl `.ico`, Tray- und Installerbilder neu:
+
+```powershell
+cargo run --release --manifest-path tools/icongen/Cargo.toml
+```
+
+| Pfad | Inhalt |
+|---|---|
+| `src/` | Das Programm (Rust, egui) |
+| `assets/` | Icon-Vorlagen und erzeugte Bilder |
+| `installer/` | Inno-Setup-Skript und die Anleitung für das Portable-ZIP |
+| `tools/` | Release-Skript, Lizenz-Sammler, Icon-Generator |
+| `docs/` | Webseite und Screenshots |
+
+## Lizenz
+
+SteamPlay Screen Changer ist freie Software unter der **GNU General Public License, Version 3 oder (nach deiner Wahl) jeder späteren Version**, ohne jede Gewährleistung. Den Lizenztext findest du in [`LICENSE`](LICENSE).
+
+Alle mitgelieferten Rust-Bibliotheken stehen unter GPL-3.0-kompatiblen Lizenzen (MIT, Apache-2.0, BSD, Zlib, ISC, BSL-1.0, Unicode-3.0 und weitere). Die in egui eingebetteten Schriften stehen unter der SIL Open Font License 1.1 und der Ubuntu Font Licence 1.0. Die vollständige Liste mit allen Lizenztexten steht in [`THIRD-PARTY-LICENSES.txt`](THIRD-PARTY-LICENSES.txt).
+
+Die Beschreibung der Parsec-VDD-Geräteschnittstelle stammt aus dem MIT-lizenzierten Projekt [nomi-san/parsec-vdd](https://github.com/nomi-san/parsec-vdd). Von dort wurde kein Code übernommen, die Ansteuerung ist eigenständig in Rust geschrieben.

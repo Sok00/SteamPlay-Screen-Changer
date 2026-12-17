@@ -1,0 +1,12 @@
+[package]
+name = "icongen"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Builds the icons (.ico), runtime icons (.rgba) and installer images (.bmp) from assets/*.svg. Developer tool only."
+publish = false
+
+[workspace]
+
+[dependencies]
+resvg = "0.45"
