@@ -1,32 +1,54 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Signing key for update releases (ECDSA P-256).
+# Keys for signed update releases (ECDSA P-256). Two keys:
 #
-# The app only installs an update if SHA256SUMS.txt carries a valid signature from
-# this key. The private key never goes into the repository: it lives in
-#   %USERPROFILE%\.steamplay-release-key\signing-key.dpapi
-# encrypted with Windows DPAPI for the current user. The public key is compiled
-# into the app (src/update_key.rs).
+# Signing key   signs SHA256SUMS.txt of every release. Kept on the release PC in
+#               %USERPROFILE%\.steamplay-release-key\signing-key.dpapi (Windows DPAPI,
+#               bound to the account), plus a password-protected backup (-Export).
+# Root key      emergency key. Never stored on the PC, only as a password-protected
+#               file kept offline. Its only job: authorise a new signing key
+#               (release-keys\SIGNING-KEY.txt + .sig). The app then trusts the new key
+#               and stops trusting the old one.
 #
-#   powershell -File tools\release-key.ps1 -New                 create the key (once)
-#   powershell -File tools\release-key.ps1 -Sign <file>         write <file>.sig
-#   powershell -File tools\release-key.ps1 -Export <path>       password-protected backup file
-#   powershell -File tools\release-key.ps1 -Import <path>       restore from that backup (any PC, any account)
-#   powershell -File tools\release-key.ps1 -Public              show the public key
-#   powershell -File tools\release-key.ps1 -CheckLeak <files>   fail if the private key is in any of them
+# Public halves are compiled into the app (src/update_key.rs). Private keys never go
+# into the repository; build-release.ps1 checks that with -CheckLeak.
 #
-# Losing the key means installed copies can't verify new updates any more; users
-# would then have to update once by hand to a version with a new public key.
+#   -New                       create the signing key (first time only)
+#   -NewRoot <file>            create the root key, written only as a password-protected file
+#   -Rotate <root key file>    new signing key, authorised by the root key (lost or stolen key,
+#                              or planned change)
+#   -Sign <file>               write <file>.sig with the signing key
+#   -Export <file>             password-protected backup of the signing key
+#   -Import <file>             restore the signing key from that backup (any PC, any account)
+#   -Public                    show the public signing key
+#   -CheckLeak <files>         fail if private key material is in any of them
+#
+# Changing a backup password changes nothing for users: just -Export again and delete
+# the old backup file.
 
-param([switch]$New, [string]$Sign, [string]$Export, [string]$Import, [switch]$Public, [Security.SecureString]$Password, [string[]]$CheckLeak)
+param(
+    [switch]$New, [string]$NewRoot, [string]$Rotate, [string]$Sign, [string]$Export, [string]$Import,
+    [switch]$Public, [Security.SecureString]$Password, [string[]]$CheckLeak
+)
 
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Security
 $keyDir = Join-Path $env:USERPROFILE ".steamplay-release-key"
 $keyFile = Join-Path $keyDir "signing-key.dpapi"
 $root = Split-Path -Parent $PSScriptRoot
+$sourceFile = Join-Path $root "src\update_key.rs"
+$statementFile = Join-Path $root "release-keys\SIGNING-KEY.txt"
+
+# First lines of backup files. Built from two parts so this script itself does not
+# trip the leak check, which looks for these lines in every file.
+$Marker = "SPSC-RELEASE-KEY-" + "BACKUP v1"
+$RootMarker = "SPSC-ROOT-KEY-" + "BACKUP v1"
+$Rounds = 600000
+
+function Hex([byte[]]$b) { -join ($b | ForEach-Object { $_.ToString("x2") }) }
+function Unhex([string]$h) { [byte[]]$(for ($i = 0; $i -lt $h.Length; $i += 2) { [Convert]::ToByte($h.Substring($i, 2), 16) }) }
 
 function Read-Key {
-    if (-not (Test-Path $keyFile)) { throw "No signing key at $keyFile. Create it with -New or restore it with -Import." }
+    if (-not (Test-Path $keyFile)) { throw "No signing key at $keyFile. Create it with -New, -Rotate or restore it with -Import." }
     $raw = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($keyFile), $null, 'CurrentUser')
     if ($raw.Length -ne 96) { throw "Key file is damaged" }
     $raw
@@ -35,6 +57,12 @@ function Read-Key {
 function Save-Key([byte[]]$raw) {
     New-Item -ItemType Directory $keyDir -Force | Out-Null
     [IO.File]::WriteAllBytes($keyFile, [Security.Cryptography.ProtectedData]::Protect($raw, $null, 'CurrentUser'))
+}
+
+function New-RawKey {
+    $k = [Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+    $p = $k.ExportParameters($true)
+    [byte[]]($p.D + $p.Q.X + $p.Q.Y)
 }
 
 function New-Ecdsa([byte[]]$raw) {
@@ -48,16 +76,46 @@ function New-Ecdsa([byte[]]$raw) {
     [Security.Cryptography.ECDsa]::Create($p)
 }
 
-function Hex([byte[]]$b) { -join ($b | ForEach-Object { $_.ToString("x2") }) }
-function Unhex([string]$h) { [byte[]]$(for ($i = 0; $i -lt $h.Length; $i += 2) { [Convert]::ToByte($h.Substring($i, 2), 16) }) }
+function Get-Signature([byte[]]$raw, [byte[]]$data) {
+    $k = New-Ecdsa $raw
+    $sig = $k.SignData($data, [Security.Cryptography.HashAlgorithmName]::SHA256)
+    if ($sig.Length -ne 64) { throw "Unexpected signature length $($sig.Length)" }
+    if (-not $k.VerifyData($data, $sig, [Security.Cryptography.HashAlgorithmName]::SHA256)) { throw "Signature check failed" }
+    $sig
+}
 
-# --- password-protected backup ---------------------------------------------------
+# --- src/update_key.rs -------------------------------------------------------------
+
+function Get-SourceKey([string]$name) {
+    $src = [IO.File]::ReadAllText($sourceFile)
+    if ($src -notmatch "pub const $name\: \[u8; 64\] = \[([^\]]*)\];") { throw "$name not found in $sourceFile" }
+    Unhex ($Matches[1] -replace '0x|,|\s', '')
+}
+
+function Get-SourceSerial {
+    $src = [IO.File]::ReadAllText($sourceFile)
+    if ($src -notmatch 'pub const UPDATE_KEY_SERIAL: u32 = (\d+);') { throw "UPDATE_KEY_SERIAL not found" }
+    [int]$Matches[1]
+}
+
+function Set-SourceKey([string]$name, [byte[]]$pub) {
+    $src = [IO.File]::ReadAllText($sourceFile)
+    $rust = ($pub | ForEach-Object { "0x{0:x2}" -f $_ }) -join ", "
+    $new = [regex]::Replace($src, "pub const $name\: \[u8; 64\] = \[[^\]]*\];", "pub const $name`: [u8; 64] = [$rust];")
+    if ($new -eq $src -and -not $src.Contains($rust)) { throw "Couldn't update $name" }
+    [IO.File]::WriteAllText($sourceFile, $new)
+}
+
+function Set-SourceSerial([int]$serial) {
+    $src = [IO.File]::ReadAllText($sourceFile)
+    [IO.File]::WriteAllText($sourceFile, ($src -replace 'pub const UPDATE_KEY_SERIAL: u32 = \d+;', "pub const UPDATE_KEY_SERIAL: u32 = $serial;"))
+}
+
+function Test-Zero([byte[]]$b) { -not ($b | Where-Object { $_ -ne 0 }) }
+
+# --- password-protected backup files ---------------------------------------------
 # PBKDF2-HMAC-SHA256 (600 000 rounds) -> 32-byte AES-256-CBC key + 32-byte HMAC-SHA256 key.
 # Encrypt-then-MAC; the MAC covers format, salt, rounds, IV and ciphertext.
-$Rounds = 600000
-# First line of a backup file. Built from two parts so this script itself does not
-# trip the leak check, which looks for this line in every file.
-$Marker = "SPSC-RELEASE-KEY-" + "BACKUP v1"
 
 function Get-PasswordBytes([Security.SecureString]$pw) {
     $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($pw)
@@ -75,9 +133,9 @@ function Get-Mac([byte[]]$macKey, [string]$text) {
     try { $h.ComputeHash([Text.Encoding]::ASCII.GetBytes($text)) } finally { $h.Dispose() }
 }
 
-function Read-NewPassword {
+function Read-NewPassword([string]$what) {
     if ($Password) { return $Password }
-    $a = Read-Host "Password for the backup (at least 12 characters)" -AsSecureString
+    $a = Read-Host "Password for the $what (at least 12 characters)" -AsSecureString
     $b = Read-Host "Repeat the password" -AsSecureString
     $pa = Get-PasswordBytes $a; $pb = Get-PasswordBytes $b
     if ($pa.Length -lt 12) { throw "Password too short (at least 12 characters)" }
@@ -85,80 +143,110 @@ function Read-NewPassword {
     $a
 }
 
-function Write-PublicKeySource([byte[]]$raw) {
-    $pub = $raw[32..95]
-    $rust = ($pub | ForEach-Object { "0x{0:x2}" -f $_ }) -join ", "
-    $src = @"
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! Public key (ECDSA P-256, X || Y) that signs SHA256SUMS.txt of every release.
-//! Generated by tools/release-key.ps1. The private key is not part of the source.
-
-pub const UPDATE_PUBLIC_KEY: [u8; 64] = [$rust];
-"@
-    [IO.File]::WriteAllText((Join-Path $root "src\update_key.rs"), $src.Replace("`r`n", "`n") + "`n")
-}
-
-if ($New) {
-    if (Test-Path $keyFile) { throw "A key already exists at $keyFile. Refusing to overwrite it." }
-    $k = [Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
-    $p = $k.ExportParameters($true)
-    [byte[]]$raw = $p.D + $p.Q.X + $p.Q.Y
-    Save-Key $raw
-    Write-PublicKeySource $raw
-    Write-Host "Key created: $keyFile"
-    Write-Host "Public key written to src\update_key.rs"
-    Write-Host "Make an offline backup now: -Export <path on a USB stick>"
-}
-elseif ($Sign) {
-    $raw = Read-Key
-    $k = New-Ecdsa $raw
-    $data = [IO.File]::ReadAllBytes((Resolve-Path $Sign))
-    $sig = $k.SignData($data, [Security.Cryptography.HashAlgorithmName]::SHA256)
-    if ($sig.Length -ne 64) { throw "Unexpected signature length $($sig.Length)" }
-    if (-not $k.VerifyData($data, $sig, [Security.Cryptography.HashAlgorithmName]::SHA256)) { throw "Signature check failed" }
-    [IO.File]::WriteAllText("$Sign.sig", (Hex $sig) + "`n")
-    Write-Host "Signed: $Sign.sig"
-}
-elseif ($Export) {
-    if (Test-Path $Export) { throw "$Export exists already. Refusing to overwrite it." }
-    $raw = Read-Key
-    $pw = Get-PasswordBytes (Read-NewPassword)
-    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
-    $salt = New-Object byte[] 32; $rng.GetBytes($salt)
-    $keys = Get-Keys $pw $salt $Rounds
+function New-Aes([byte[]]$key) {
     $aes = [Security.Cryptography.Aes]::Create()
-    $aes.KeySize = 256; $aes.Mode = 'CBC'; $aes.Padding = 'PKCS7'
-    $aes.Key = $keys[0..31]; $aes.GenerateIV()
-    $ct = $aes.CreateEncryptor().TransformFinalBlock($raw, 0, $raw.Length)
-    $body = "$Marker`nrounds:$Rounds`nsalt:$(Hex $salt)`niv:$(Hex $aes.IV)`ndata:$(Hex $ct)`n"
-    $mac = Get-Mac $keys[32..63] $body
-    [IO.File]::WriteAllText($Export, $body + "mac:$(Hex $mac)`n")
-    # Check right away that the written file decrypts back to the same key.
-    $aes.IV = Unhex ((Get-Content $Export | Where-Object { $_ -like "iv:*" }) -replace '^iv:', '')
-    $back = $aes.CreateDecryptor().TransformFinalBlock($ct, 0, $ct.Length)
-    if ((Hex $back) -ne (Hex $raw)) { Remove-Item $Export; throw "Backup check failed" }
-    Write-Host "Password-protected backup written to $Export"
-    Write-Host "Public key in it: $(Hex $raw[32..95])"
+    $aes.KeySize = 256; $aes.Mode = 'CBC'; $aes.Padding = 'PKCS7'; $aes.Key = $key
+    $aes
 }
-elseif ($Import) {
+
+function Write-Backup([byte[]]$raw, [string]$path, [string]$marker, [string]$what) {
+    if (Test-Path $path) { throw "$path exists already. Refusing to overwrite it." }
+    $pwSecure = Read-NewPassword $what
+    $pw = Get-PasswordBytes $pwSecure
+    $salt = New-Object byte[] 32
+    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($salt)
+    $keys = Get-Keys $pw $salt $Rounds
+    $aes = New-Aes $keys[0..31]; $aes.GenerateIV()
+    $ct = $aes.CreateEncryptor().TransformFinalBlock($raw, 0, $raw.Length)
+    $body = "$marker`nrounds:$Rounds`nsalt:$(Hex $salt)`niv:$(Hex $aes.IV)`ndata:$(Hex $ct)`n"
+    [IO.File]::WriteAllText($path, $body + "mac:$(Hex (Get-Mac $keys[32..63] $body))`n")
+    # Read it back with the same password before relying on it.
+    $back = Read-Backup $path $marker $pwSecure
+    if ((Hex $back) -ne (Hex $raw)) { Remove-Item $path; throw "Backup check failed" }
+}
+
+function Read-Backup([string]$path, [string]$marker, [Security.SecureString]$pwGiven) {
+    if ((Get-Content $path -TotalCount 1) -ne $marker) { throw "$path is not the right kind of key backup" }
     $lines = @{}
-    foreach ($l in (Get-Content $Import)) { if ($l -match '^(\w+):(.*)$') { $lines[$Matches[1]] = $Matches[2].Trim() } }
-    if ((Get-Content $Import -TotalCount 1) -ne $Marker) { throw "Not a key backup file" }
-    $pw = if ($Password) { Get-PasswordBytes $Password } else { Get-PasswordBytes (Read-Host "Password of the backup" -AsSecureString) }
+    foreach ($l in (Get-Content $path)) { if ($l -match '^(\w+):(.*)$') { $lines[$Matches[1]] = $Matches[2].Trim() } }
+    $pw = if ($pwGiven) { Get-PasswordBytes $pwGiven } elseif ($Password) { Get-PasswordBytes $Password } else { Get-PasswordBytes (Read-Host "Password of $path" -AsSecureString) }
     $rounds = [int]$lines.rounds
+    if ($rounds -lt 100000) { throw "Backup uses too few rounds" }
     $keys = Get-Keys $pw (Unhex $lines.salt) $rounds
-    $body = "$Marker`nrounds:$rounds`nsalt:$($lines.salt)`niv:$($lines.iv)`ndata:$($lines.data)`n"
+    $body = "$marker`nrounds:$rounds`nsalt:$($lines.salt)`niv:$($lines.iv)`ndata:$($lines.data)`n"
     $mac = Get-Mac $keys[32..63] $body
     $expected = Unhex $lines.mac
     $diff = $mac.Length -bxor $expected.Length
     for ($i = 0; $i -lt [Math]::Min($mac.Length, $expected.Length); $i++) { $diff = $diff -bor ($mac[$i] -bxor $expected[$i]) }
     if ($diff -ne 0) { throw "Wrong password or the file was changed" }
-    $aes = [Security.Cryptography.Aes]::Create()
-    $aes.KeySize = 256; $aes.Mode = 'CBC'; $aes.Padding = 'PKCS7'
-    $aes.Key = $keys[0..31]; $aes.IV = Unhex $lines.iv
+    $aes = New-Aes $keys[0..31]; $aes.IV = Unhex $lines.iv
     $ct = Unhex $lines.data
     [byte[]]$raw = $aes.CreateDecryptor().TransformFinalBlock($ct, 0, $ct.Length)
     if ($raw.Length -ne 96) { throw "Backup content has the wrong length" }
+    $raw
+}
+
+# --- commands ------------------------------------------------------------------------
+
+if ($New) {
+    if (Test-Path $keyFile) { throw "A key already exists at $keyFile. Refusing to overwrite it." }
+    $raw = New-RawKey
+    Save-Key $raw
+    Set-SourceKey "UPDATE_PUBLIC_KEY" $raw[32..95]
+    Write-Host "Signing key created: $keyFile"
+    Write-Host "Make a backup now: -Export <file on a USB stick>"
+}
+elseif ($NewRoot) {
+    if (-not (Test-Zero (Get-SourceKey "ROOT_PUBLIC_KEY"))) {
+        throw "src\update_key.rs already has a root key. Installed copies trust it; replacing it needs a manual update by every user."
+    }
+    $raw = New-RawKey
+    Write-Backup $raw $NewRoot $RootMarker "root key"
+    Set-SourceKey "ROOT_PUBLIC_KEY" $raw[32..95]
+    Write-Host "Root key written to $NewRoot (password-protected). It is not stored anywhere else."
+    Write-Host "Keep it offline (USB stick, password manager). Don't leave it on this PC."
+}
+elseif ($Rotate) {
+    $rootRaw = Read-Backup $Rotate $RootMarker $null
+    if ((Hex $rootRaw[32..95]) -ne (Hex (Get-SourceKey "ROOT_PUBLIC_KEY"))) { throw "This root key doesn't match ROOT_PUBLIC_KEY in src\update_key.rs" }
+    $serial = (Get-SourceSerial) + 1
+    if (Test-Path $keyFile) {
+        $retired = Join-Path $keyDir ("signing-key.retired-{0}.dpapi" -f (Get-Date -Format yyyyMMdd-HHmmss))
+        Move-Item $keyFile $retired
+        Write-Host "Old signing key moved to $retired (no longer trusted after the next release)."
+    }
+    $raw = New-RawKey
+    Save-Key $raw
+    $text = "SteamPlay Screen Changer signing key`nserial: $serial`nkey: $(Hex $raw[32..95])`n"
+    $data = [Text.Encoding]::ASCII.GetBytes($text)
+    New-Item -ItemType Directory (Split-Path $statementFile) -Force | Out-Null
+    [IO.File]::WriteAllBytes($statementFile, $data)
+    [IO.File]::WriteAllText("$statementFile.sig", (Hex (Get-Signature $rootRaw $data)) + "`n")
+    Set-SourceKey "UPDATE_PUBLIC_KEY" $raw[32..95]
+    Set-SourceSerial $serial
+    Write-Host "New signing key (serial $serial) saved to $keyFile"
+    Write-Host "Authorisation written to release-keys\SIGNING-KEY.txt(.sig); every release from now on carries it."
+    Write-Host "Make a backup of the new signing key now: -Export <file on a USB stick>"
+}
+elseif ($Sign) {
+    $raw = Read-Key
+    if ((Hex $raw[32..95]) -ne (Hex (Get-SourceKey "UPDATE_PUBLIC_KEY"))) { throw "Signing key doesn't match UPDATE_PUBLIC_KEY in src\update_key.rs" }
+    if (Test-Zero (Get-SourceKey "ROOT_PUBLIC_KEY")) { throw "No root key in src\update_key.rs yet. Create it with -NewRoot <file>." }
+    if ((Get-SourceSerial) -gt 1) {
+        if (-not (Test-Path $statementFile)) { throw "Serial > 1 but release-keys\SIGNING-KEY.txt is missing" }
+        if (-not ([IO.File]::ReadAllText($statementFile).Contains("key: $(Hex $raw[32..95])"))) { throw "release-keys\SIGNING-KEY.txt is for another key" }
+    }
+    $data = [IO.File]::ReadAllBytes((Resolve-Path $Sign))
+    [IO.File]::WriteAllText("$Sign.sig", (Hex (Get-Signature $raw $data)) + "`n")
+    Write-Host "Signed: $Sign.sig"
+}
+elseif ($Export) {
+    $raw = Read-Key
+    Write-Backup $raw $Export $Marker "backup"
+    Write-Host "Password-protected backup written to $Export"
+}
+elseif ($Import) {
+    $raw = Read-Backup $Import $Marker $null
     if (Test-Path $keyFile) {
         if ((Hex (Read-Key)) -eq (Hex $raw)) { Write-Host "Backup OK: it holds the same key as $keyFile"; return }
         throw "A different key already exists at $keyFile. Refusing to overwrite it."
@@ -167,14 +255,11 @@ elseif ($Import) {
     Write-Host "Key restored to $keyFile"
 }
 elseif ($CheckLeak) {
-    # Looks for the private key as raw bytes and as hex (both cases) without printing it.
+    # Looks for the signing key as raw bytes, hex and base64, and for backup files,
+    # without printing anything secret. (The root key is never on this PC.)
     [byte[]]$d = (Read-Key)[0..31]
     $hexLower = Hex $d
-    $needles = @(
-        [Text.Encoding]::GetEncoding(28591).GetString($d),
-        $hexLower, $hexLower.ToUpper(),
-        [Convert]::ToBase64String($d)
-    )
+    $needles = @([Text.Encoding]::GetEncoding(28591).GetString($d), $hexLower, $hexLower.ToUpper(), [Convert]::ToBase64String($d), $Marker, $RootMarker)
     $found = @()
     foreach ($f in $CheckLeak) {
         if (-not (Test-Path $f -PathType Leaf)) { continue }
@@ -182,7 +267,6 @@ elseif ($CheckLeak) {
         $latin = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
         $utf16 = [Text.Encoding]::Unicode.GetString($bytes)
         foreach ($n in $needles) { if ($latin.Contains($n) -or $utf16.Contains($n)) { $found += $f; break } }
-        if ($latin.Contains($Marker)) { $found += $f }
     }
     if ($found) { throw "PRIVATE KEY MATERIAL FOUND in: $($found -join ', ')" }
     Write-Host "No private key material in $($CheckLeak.Count) files."

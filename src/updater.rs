@@ -11,16 +11,21 @@
 //! - Everything from the GitHub API is untrusted: the tag must be a plain version, the
 //!   asset names must be exactly the expected ones, and the download URLs are built
 //!   here from the fixed repository path, not taken from the API.
-//! - `SHA256SUMS.txt` must be signed (ECDSA P-256) with the release key whose public half
-//!   is in `update_key.rs`. The signed file names contain the version, so an old signed
-//!   release can't be passed off as a new one. Then the file's SHA-256 must match.
+//! - `SHA256SUMS.txt` must be signed (ECDSA P-256) with the trusted signing key. The signed
+//!   file names contain the version, so an old signed release can't be passed off as a
+//!   new one. Then the file's SHA-256 must match.
+//! - Trusted signing key: the one built in (`update_key.rs`), unless a release carries
+//!   `SIGNING-KEY.txt` signed by the offline root key with a higher serial number. That
+//!   key then replaces the old one for good (stored with its root signature and checked
+//!   again on every load). A release signed with any other key is not offered, and the
+//!   app never asks to install it by hand.
 //! - The verified file goes into a fresh folder, is hashed again right before use and
 //!   stays open without write sharing while it is used.
 
 use crate::controller::Shared;
 use crate::ffi::*;
 use crate::logger::log;
-use crate::update_key::UPDATE_PUBLIC_KEY;
+use crate::update_key::{ROOT_PUBLIC_KEY, UPDATE_KEY_SERIAL, UPDATE_PUBLIC_KEY};
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -43,6 +48,9 @@ const FIRST_CHECK_AFTER: Duration = Duration::from_secs(15);
 const MAX_SETUP_BYTES: usize = 200 * 1024 * 1024;
 const SUMS_NAME: &str = "SHA256SUMS.txt";
 const SIG_NAME: &str = "SHA256SUMS.txt.sig";
+const KEY_NAME: &str = "SIGNING-KEY.txt";
+const KEY_SIG_NAME: &str = "SIGNING-KEY.txt.sig";
+const KEY_HEADER: &str = "SteamPlay Screen Changer signing key";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
@@ -51,6 +59,8 @@ pub struct Release {
     pub page_url: String,
     setup_name: String,
     zip_name: String,
+    /// Release carries a root-signed SIGNING-KEY.txt
+    key_statement: bool,
 }
 
 impl Release {
@@ -159,7 +169,14 @@ impl Updater {
             return;
         }
         self.set(State::Checking);
-        match fetch_latest() {
+        let latest = fetch_latest().and_then(|r| {
+            if is_newer(&r.version, current_version()) {
+                // Only offer a release whose signature is valid.
+                verified_sums(&r)?;
+            }
+            Ok(r)
+        });
+        match latest {
             Ok(r) if is_newer(&r.version, current_version()) => {
                 let skipped = self.settings.lock().unwrap().skipped.clone();
                 if !manual && skipped == r.version {
@@ -386,12 +403,17 @@ fn fetch_latest() -> Result<Release, String> {
         setup_name: format!("SteamPlay-Screen-Changer-{version}-Setup.exe"),
         zip_name: format!("SteamPlay-Screen-Changer-{version}-Portable.zip"),
         version,
+        key_statement: false,
     };
     // Every file we need must be listed with exactly the URL we would build ourselves.
     let assets = v["assets"].as_array().cloned().unwrap_or_default();
+    let listed = |name: &str| assets.iter().any(|a| a["name"].as_str() == Some(name) && a["browser_download_url"].as_str() == Some(r.url(name).as_str()));
+    let key_statement = listed(KEY_NAME);
+    if key_statement != listed(KEY_SIG_NAME) {
+        return Err(tr!("Schlüsselfreigabe im Release unvollständig", "Key authorisation in the release is incomplete").into());
+    }
     for name in [r.setup_name.as_str(), r.zip_name.as_str(), SUMS_NAME, SIG_NAME] {
-        let listed = assets.iter().any(|a| a["name"].as_str() == Some(name) && a["browser_download_url"].as_str() == Some(r.url(name).as_str()));
-        if !listed {
+        if !listed(name) {
             return Err(if name == SIG_NAME {
                 tr!("Release ist nicht signiert, wird nicht angeboten", "Release isn't signed, not offered").to_string()
             } else {
@@ -399,19 +421,126 @@ fn fetch_latest() -> Result<Release, String> {
             });
         }
     }
-    Ok(r)
+    Ok(Release { key_statement, ..r })
 }
 
-/// Downloads SHA256SUMS.txt and its signature, checks the signature and returns the
-/// checksum listed for `name`.
-fn signed_checksum(r: &Release, name: &str) -> Result<String, String> {
+/// Downloads SHA256SUMS.txt and its signature and checks it with the trusted signing key
+/// (after taking over a new root-authorised key, if the release carries one).
+fn verified_sums(r: &Release) -> Result<String, String> {
+    let store = key_store_path();
+    let mut key = trusted_key(&ROOT_PUBLIC_KEY, load_statement(&store));
+    if r.key_statement {
+        let statement = http_get(&r.url(KEY_NAME), 4096, None)?;
+        let sig = parse_sig(&http_get(&r.url(KEY_SIG_NAME), 1024, None)?)?;
+        let newer = apply_statement(key, &ROOT_PUBLIC_KEY, &statement, &sig)?;
+        if newer.serial > key.serial {
+            log(trf!(
+                "Neuer Signaturschlüssel Nr. {} übernommen, der alte gilt nicht mehr.",
+                "Took over new signing key no. {}; the old one is no longer trusted.",
+                newer.serial
+            ));
+            save_statement(&store, &statement, &sig);
+            key = newer;
+        }
+    }
     let sums = http_get(&r.url(SUMS_NAME), 64 * 1024, None)?;
-    let sig_text = http_get(&r.url(SIG_NAME), 1024, None)?;
-    let sig = parse_hex::<64>(std::str::from_utf8(&sig_text).unwrap_or_default().trim())
-        .ok_or(tr!("Signatur hat ein falsches Format", "Signature has a wrong format"))?;
-    verify_signature(&sums, &sig)?;
-    checksum_for(std::str::from_utf8(&sums).map_err(|e| e.to_string())?, name)
-        .ok_or_else(|| tr!("Prüfsumme für die Datei fehlt", "Checksum for the file is missing").to_string())
+    let sig = parse_sig(&http_get(&r.url(SIG_NAME), 1024, None)?)?;
+    verify_with(&key.key, &sums, &sig).map_err(|_| {
+        tr!(
+            "Update ist nicht mit dem bekannten Schlüssel signiert und wird nicht angeboten",
+            "Update isn't signed with the known key and is not offered"
+        )
+        .to_string()
+    })?;
+    String::from_utf8(sums).map_err(|e| e.to_string())
+}
+
+/// Checksum for `name` from the verified SHA256SUMS.txt.
+fn signed_checksum(r: &Release, name: &str) -> Result<String, String> {
+    checksum_for(&verified_sums(r)?, name).ok_or_else(|| tr!("Prüfsumme für die Datei fehlt", "Checksum for the file is missing").to_string())
+}
+
+fn parse_sig(text: &[u8]) -> Result<[u8; 64], String> {
+    parse_hex::<64>(std::str::from_utf8(text).unwrap_or_default().trim()).ok_or_else(|| tr!("Signatur hat ein falsches Format", "Signature has a wrong format").to_string())
+}
+
+/// A signing key the app trusts, with its serial number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TrustedKey {
+    serial: u32,
+    key: [u8; 64],
+}
+
+const BUILT_IN_KEY: TrustedKey = TrustedKey { serial: UPDATE_KEY_SERIAL, key: UPDATE_PUBLIC_KEY };
+
+/// Exact format: header, "serial: <n>", "key: <128 lowercase hex>", each line ending in \n.
+fn parse_statement(data: &[u8]) -> Option<TrustedKey> {
+    let text = std::str::from_utf8(data).ok()?;
+    let mut lines = text.strip_suffix('\n')?.split('\n');
+    if lines.next()? != KEY_HEADER {
+        return None;
+    }
+    let serial_text = lines.next()?.strip_prefix("serial: ")?;
+    let hex = lines.next()?.strip_prefix("key: ")?;
+    if lines.next().is_some() || serial_text.is_empty() || serial_text.len() > 9 || !serial_text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if hex.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    let k = TrustedKey { serial: serial_text.parse().ok()?, key: parse_hex::<64>(hex)? };
+    // Reject anything that isn't the canonical form (leading zeros and the like).
+    (format!("{KEY_HEADER}\nserial: {}\nkey: {hex}\n", k.serial) == text).then_some(k)
+}
+
+/// Checks a key statement with the root key. A higher serial replaces the current key;
+/// an older statement is ignored; the same serial must name the same key.
+fn apply_statement(current: TrustedKey, root: &[u8; 64], statement: &[u8], sig: &[u8; 64]) -> Result<TrustedKey, String> {
+    let bad = || tr!("Schlüsselfreigabe ungültig, Update verworfen", "Invalid key authorisation, update discarded").to_string();
+    if root.iter().all(|&b| b == 0) {
+        return Err(bad());
+    }
+    verify_with(root, statement, sig).map_err(|_| bad())?;
+    let k = parse_statement(statement).ok_or_else(bad)?;
+    if k.serial > current.serial {
+        Ok(k)
+    } else if k.serial < current.serial || k.key == current.key {
+        Ok(current)
+    } else {
+        Err(bad())
+    }
+}
+
+/// The key to check releases with: built in, or a newer one taken over earlier.
+fn trusted_key(root: &[u8; 64], stored: Option<(Vec<u8>, [u8; 64])>) -> TrustedKey {
+    stored
+        .and_then(|(statement, sig)| apply_statement(BUILT_IN_KEY, root, &statement, &sig).ok())
+        .unwrap_or(BUILT_IN_KEY)
+}
+
+fn key_store_path() -> PathBuf {
+    crate::config::app_dir().join("update-signing-key.txt")
+}
+
+/// Stored as: signature hex line, then the statement exactly as signed.
+fn load_statement(path: &Path) -> Option<(Vec<u8>, [u8; 64])> {
+    let data = std::fs::read(path).ok()?;
+    if data.len() > 4096 {
+        return None;
+    }
+    let split = data.iter().position(|&b| b == b'\n')?;
+    let sig = parse_hex::<64>(std::str::from_utf8(&data[..split]).ok()?)?;
+    Some((data[split + 1..].to_vec(), sig))
+}
+
+fn save_statement(path: &Path, statement: &[u8], sig: &[u8; 64]) {
+    let mut out: Vec<u8> = sig.iter().map(|b| format!("{b:02x}")).collect::<String>().into_bytes();
+    out.push(b'\n');
+    out.extend_from_slice(statement);
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, &out).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
 }
 
 /// Strict parser for "<64 lowercase hex>  <name>" lines.
@@ -433,13 +562,14 @@ fn parse_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-/// ECDSA P-256 with SHA-256 (signature r || s, 64 bytes), checked by Windows CNG.
-fn verify_signature(data: &[u8], sig: &[u8; 64]) -> Result<(), String> {
+/// ECDSA P-256 with SHA-256 (signature r || s, 64 bytes) against `public` (X || Y),
+/// checked by Windows CNG.
+fn verify_with(public: &[u8; 64], data: &[u8], sig: &[u8; 64]) -> Result<(), String> {
     let hash = sha256(data)?;
     let mut blob = Vec::with_capacity(8 + 64);
     blob.extend_from_slice(&0x3153_4345u32.to_le_bytes()); // BCRYPT_ECDSA_PUBLIC_P256_MAGIC "ECS1"
     blob.extend_from_slice(&32u32.to_le_bytes());
-    blob.extend_from_slice(&UPDATE_PUBLIC_KEY);
+    blob.extend_from_slice(public);
     let (alg_id, blob_type) = (wide("ECDSA_P256"), wide("ECCPUBLICBLOB"));
     let ok = unsafe {
         let mut alg = null_mut();
@@ -841,14 +971,89 @@ mod tests {
         const DATA: &[u8] = b"abc123  test.exe\n";
         const SIG: &str = "8ec3e99b3db8bc38289f0a81395f53bcf487d1725c53f5981d37369fc3551b05966bfd1ec87a213a68b9e275216527fff9c0e3be6400bb3902ced1af059da801";
         let sig = parse_hex::<64>(SIG).unwrap();
-        assert!(verify_signature(DATA, &sig).is_ok());
-        assert!(verify_signature(b"abc124  test.exe\n", &sig).is_err(), "changed data must fail");
+        let key = &UPDATE_PUBLIC_KEY;
+        assert!(verify_with(key, DATA, &sig).is_ok());
+        assert!(verify_with(key, b"abc124  test.exe\n", &sig).is_err(), "changed data must fail");
         let mut bad = sig;
         bad[10] ^= 1;
-        assert!(verify_signature(DATA, &bad).is_err(), "changed signature must fail");
-        assert!(verify_signature(DATA, &[0u8; 64]).is_err());
+        assert!(verify_with(key, DATA, &bad).is_err(), "changed signature must fail");
+        assert!(verify_with(key, DATA, &[0u8; 64]).is_err());
         assert_eq!(parse_hex::<64>(&SIG[2..]), None);
         assert_eq!(parse_hex::<2>("zz00"), None);
+    }
+
+    // Throwaway keys, made only for these tests (their private halves were discarded).
+    const T_ROOT: &str = "e40d0a9f3f406b1b44addc9ba1e45e300f09ded827ceb61bf5c579c4ba0f395af73f2cf24c4ef74ba778c8069d630d3863862aa77aa459a2de87bdd163488b4d";
+    const T_K2: &str = "bf41709990e1128eb87a24b65fbee8a180cfe25b2a8a1be1331a5861f4bb191fb08351eced2afa07e54ca063192fd09300a48c6566df5c5f4b3962f797c875bd";
+    const T_K3: &str = "da5a009be081ab28eb81d0a6ef2379a410c9e699265f6b968d2acaf90059adc23008b3f1ccef0a8dc2dbdbc9da361c8012039a3d4581d764539dc11a5e1137c6";
+    const T_EVIL: &str = "ca049fe5a23e85cb0d5b892f3abc5533a29c387ccc5b09b2a77dc2ab2cfa614b99461b4d1cd350f723f491de0bf55525cbe223fa4e893b5517f7329479ae9cd1";
+    const T_ST2_SIG: &str = "b15cfb5321d2c4e67faa1627f73e3a8fb93b0a65ba82cd91b8d8ee705332dee69d390f07eb850c9db14396600d420891ae28f1ca79fc6f5f6d8f3182f195e014";
+    const T_ST3_SIG: &str = "27248081d2f5c0196394c276b8c5c9e3b2ad72cd496d00263e82948303658293c9a40b26c9abdc1930532a746667e0df0106f37d7b48fc30fb16d7483f13930d";
+    const T_EVIL_ST_SIG: &str = "d0dede643de6c0f3531d44050c712cdec6ba65606b5d81cd1b59d15e38dee6e04e8b547be2215a29f5a5d761ceaeb05cd8f4aa5240cf102630651bd10d3ae5bb";
+    const T_SUMS_K2_SIG: &str = "a16973812f3108b6632aba7e4cf8da00eb0b2369850f2f8d341a86c079bbd0fa9c555fa9eb9b48e83f59eb5adb7324a7c0d11213197d6b809a39c9360ebb7c55";
+
+    fn h64(s: &str) -> [u8; 64] {
+        parse_hex::<64>(s).unwrap()
+    }
+    fn statement(serial: u32, key: &str) -> Vec<u8> {
+        format!("{KEY_HEADER}\nserial: {serial}\nkey: {key}\n").into_bytes()
+    }
+
+    #[test]
+    fn key_rotation() {
+        let root = h64(T_ROOT);
+        let start = TrustedKey { serial: 1, key: UPDATE_PUBLIC_KEY };
+        let k2 = apply_statement(start, &root, &statement(2, T_K2), &h64(T_ST2_SIG)).unwrap();
+        assert_eq!(k2, TrustedKey { serial: 2, key: h64(T_K2) });
+        let k3 = apply_statement(k2, &root, &statement(3, T_K3), &h64(T_ST3_SIG)).unwrap();
+        assert_eq!(k3.serial, 3);
+        // Going back to an older authorised key is ignored.
+        assert_eq!(apply_statement(k3, &root, &statement(2, T_K2), &h64(T_ST2_SIG)).unwrap(), k3);
+        // Same serial with another key is a conflict.
+        let other = TrustedKey { serial: 2, key: h64(T_K3) };
+        assert!(apply_statement(other, &root, &statement(2, T_K2), &h64(T_ST2_SIG)).is_err());
+        // A statement signed by anyone but the root key is rejected, even with a high serial.
+        assert!(apply_statement(start, &root, &statement(9, T_EVIL), &h64(T_EVIL_ST_SIG)).is_err());
+        // Changed content breaks the signature.
+        assert!(apply_statement(start, &root, &statement(5, T_K2), &h64(T_ST2_SIG)).is_err());
+        // Without a root key nothing can be authorised.
+        assert!(apply_statement(start, &[0u8; 64], &statement(2, T_K2), &h64(T_ST2_SIG)).is_err());
+        // The new key verifies releases, the old one no longer does.
+        let sums = format!("{}  x.exe\n", "a".repeat(64));
+        assert!(verify_with(&k2.key, sums.as_bytes(), &h64(T_SUMS_K2_SIG)).is_ok());
+        assert!(verify_with(&UPDATE_PUBLIC_KEY, sums.as_bytes(), &h64(T_SUMS_K2_SIG)).is_err());
+    }
+
+    #[test]
+    fn statement_format_is_strict() {
+        assert!(parse_statement(&statement(2, T_K2)).is_some());
+        let s = |t: &str| parse_statement(t.as_bytes());
+        assert!(s(&format!("{KEY_HEADER}\nserial: 2\nkey: {T_K2}")).is_none(), "missing newline");
+        assert!(s(&format!("{KEY_HEADER}\nserial: 02\nkey: {T_K2}\n")).is_none(), "leading zero");
+        assert!(s(&format!("{KEY_HEADER}\nserial: 2\nkey: {}\n", T_K2.to_uppercase())).is_none());
+        assert!(s(&format!("{KEY_HEADER}\r\nserial: 2\r\nkey: {T_K2}\r\n")).is_none());
+        assert!(s(&format!("{KEY_HEADER}\nserial: 2\nkey: {T_K2}\nextra\n")).is_none());
+        assert!(s(&format!("Other header\nserial: 2\nkey: {T_K2}\n")).is_none());
+        assert!(s(&format!("{KEY_HEADER}\nserial: -2\nkey: {T_K2}\n")).is_none());
+    }
+
+    #[test]
+    fn stored_key_is_checked_again() {
+        let root = h64(T_ROOT);
+        let dir = std::env::temp_dir().join(format!("spsc-keytest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key.txt");
+        save_statement(&path, &statement(2, T_K2), &h64(T_ST2_SIG));
+        assert_eq!(trusted_key(&root, load_statement(&path)).serial, 2);
+        // Swapping in another key locally doesn't work: the root signature no longer fits.
+        let mut data = std::fs::read(&path).unwrap();
+        let n = data.len();
+        data[n - 3] = if data[n - 3] == b'0' { b'1' } else { b'0' };
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(trusted_key(&root, load_statement(&path)), BUILT_IN_KEY);
+        std::fs::write(&path, b"garbage").unwrap();
+        assert_eq!(trusted_key(&root, load_statement(&path)), BUILT_IN_KEY);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

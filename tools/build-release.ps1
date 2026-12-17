@@ -3,6 +3,7 @@
 #   SteamPlay-Screen-Changer-<version>-Setup.exe     (installer)
 #   SteamPlay-Screen-Changer-<version>-Portable.zip  (no installer)
 #   SHA256SUMS.txt, SHA256SUMS.txt.sig (signed with the release key)
+#   SIGNING-KEY.txt(.sig) after a key change (see tools\release-key.ps1 -Rotate)
 # GitHub adds the source code archives to every release by itself.
 #
 # Usage (from the project folder):  powershell -File tools\build-release.ps1 [-TargetDir <cargo target dir>]
@@ -65,6 +66,12 @@ Get-ChildItem $dist -File | Where-Object Name -ne "SHA256SUMS.txt" | Sort-Object
 # Signature: the app installs an update only if SHA256SUMS.txt is signed with the
 # release key (private key stays in %USERPROFILE%\.steamplay-release-key, see tools\release-key.ps1).
 & (Join-Path $PSScriptRoot "release-key.ps1") -Sign (Join-Path $dist "SHA256SUMS.txt")
+
+# After a key change: the root-signed authorisation of the new signing key goes into
+# every release, so copies that still trust the old key can take over the new one.
+if (Test-Path release-keys\SIGNING-KEY.txt) {
+    Copy-Item release-keys\SIGNING-KEY.txt, release-keys\SIGNING-KEY.txt.sig $dist
+}
 
 # Leak check: the private key must not be in the repository, the binary or the release files.
 $tracked = git ls-files | ForEach-Object { Join-Path $root $_ }

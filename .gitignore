@@ -19,3 +19,4 @@ claude*.md
 *.key
 *.pfx
 *.p12
+*root-key*

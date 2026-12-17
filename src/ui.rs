@@ -368,32 +368,50 @@ fn interact_anim(ui: &Ui, resp: &Response, enabled: bool) -> (f32, f32) {
     (h, d)
 }
 
-/// Light wave that spreads from the click point and fades out.
-fn click_ripple(ui: &Ui, resp: &Response, clip: Rect, radius: f32) {
+/// Click feedback: a soft light that follows the exact rounded shape of the widget,
+/// grows a little and fades out.
+fn click_ripple(ui: &Ui, resp: &Response, body: Rect, radius: f32) {
     let key = resp.id.with("ripple");
     let now = ui.input(|i| i.time);
     if resp.clicked() {
-        let pos = resp.interact_pointer_pos().unwrap_or(clip.center());
-        ui.data_mut(|d| d.insert_temp(key, (now, pos)));
+        ui.data_mut(|d| d.insert_temp(key, now));
     }
-    let Some((t0, pos)) = ui.data(|d| d.get_temp::<(f64, Pos2)>(key)) else { return };
-    const DUR: f64 = 0.45;
+    let Some(t0) = ui.data(|d| d.get_temp::<f64>(key)) else { return };
+    const DUR: f64 = 0.35;
     let age = now - t0;
     if age > DUR {
-        ui.data_mut(|d| d.remove::<(f64, Pos2)>(key));
+        ui.data_mut(|d| d.remove::<f64>(key));
         return;
     }
     let k = (age / DUR) as f32;
-    let far = [clip.left_top(), clip.right_top(), clip.left_bottom(), clip.right_bottom()]
-        .iter()
-        .map(|c| c.distance(pos))
-        .fold(0.0, f32::max);
-    let alpha = ((1.0 - k) * 60.0) as u8;
-    // Clip to the button; for rounded buttons stay inside the straight part.
-    let inner = clip.shrink2(Vec2::new(0.0, (radius * 0.3).min(clip.height() / 2.0)));
-    let p = ui.painter().with_clip_rect(inner.union(clip.shrink2(Vec2::new(radius * 0.3, 0.0))));
-    p.circle_filled(pos, far * ease_out(k), Color32::from_white_alpha(alpha));
+    let fade = 1.0 - ease_out(k);
+    // Inner glow on the widget itself.
+    ui.painter().rect_filled(body, radius, Color32::from_white_alpha((fade * 34.0) as u8));
+    // Thin ring that moves outward, same corner radius as the widget.
+    let grow = 5.0 * ease_out(k);
+    ui.painter().rect_stroke(
+        body.expand(grow),
+        radius + grow,
+        Stroke::new(1.5_f32, Color32::from_white_alpha((fade * 70.0) as u8)),
+        StrokeKind::Outside,
+    );
     ui.ctx().request_repaint();
+}
+
+const KEYBOARD_NAV: &str = "keyboard_nav";
+
+/// Called once per frame: remembers whether the keyboard (Tab) was used since the last
+/// mouse click. Focus rings only show for keyboard use, not after clicking.
+fn track_keyboard_nav(ctx: &egui::Context) {
+    let key = egui::Id::new(KEYBOARD_NAV);
+    let (tab, click) = ctx.input(|i| (i.key_pressed(egui::Key::Tab), i.pointer.any_pressed()));
+    if tab || click {
+        ctx.data_mut(|d| d.insert_temp(key, tab));
+    }
+}
+
+fn keyboard_nav(ui: &Ui) -> bool {
+    ui.data(|d| d.get_temp::<bool>(egui::Id::new(KEYBOARD_NAV))).unwrap_or(false)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -424,8 +442,8 @@ fn button_ex(ui: &mut Ui, text: &str, icon: Option<BtnIcon>, kind: Btn, enabled:
         Btn::Primary => (BUTTON, Color32::from_rgb(30, 136, 255), Color32::from_rgb(0, 92, 196), Color32::WHITE, None, 8.0, 36.0),
         Btn::Secondary => (ELEV, OFF, Color32::from_rgb(76, 76, 80), TEXT, None, 8.0, 32.0),
         Btn::Danger => (ELEV, Color32::from_rgb(74, 38, 38), Color32::from_rgb(96, 44, 44), RED, None, 8.0, 32.0),
-        Btn::Link => (clear, Color32::from_rgba_premultiplied(8, 26, 48, 48), Color32::from_rgba_premultiplied(12, 40, 72, 72), ACCENT_TEXT, None, 7.0, 28.0),
-        Btn::DangerLink => (clear, Color32::from_rgba_premultiplied(50, 20, 18, 48), Color32::from_rgba_premultiplied(72, 28, 26, 72), RED, None, 7.0, 28.0),
+        Btn::Link => (clear, clear, clear, ACCENT_TEXT, None, 7.0, 28.0),
+        Btn::DangerLink => (clear, clear, clear, RED, None, 7.0, 28.0),
         Btn::Chip(true) => (ACCENT, Color32::from_rgb(40, 150, 255), Color32::from_rgb(0, 104, 214), Color32::WHITE, Some(ACCENT), 15.0, 30.0),
         Btn::Chip(false) => (clear, HOVER, ELEV, TEXT, Some(BORDER), 15.0, 30.0),
     };
@@ -446,7 +464,8 @@ fn button_ex(ui: &mut Ui, text: &str, icon: Option<BtnIcon>, kind: Btn, enabled:
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     if ui.is_rect_visible(rect) {
         let (h, d) = interact_anim(ui, &resp, enabled);
-        let body = rect.shrink(d * 1.2);
+        let is_link = matches!(kind, Btn::Link | Btn::DangerLink);
+        let body = if is_link { rect } else { rect.shrink(d * 1.2) };
         let mut bg = lerp_rgba(fill, hover, h);
         bg = lerp_rgba(bg, press, d);
         let stroke = match border {
@@ -455,9 +474,11 @@ fn button_ex(ui: &mut Ui, text: &str, icon: Option<BtnIcon>, kind: Btn, enabled:
         };
         let alpha = if enabled { 1.0 } else { 0.4 };
         ui.painter().rect(body, radius, bg.gamma_multiply(alpha), stroke, StrokeKind::Inside);
-        if enabled {
+        if enabled && !is_link {
             click_ripple(ui, &resp, body, radius);
         }
+        // Links: brighter on hover, a little dimmer while pressed.
+        let fg = if is_link { lerp_color(lerp_color(fg, Color32::WHITE, h * 0.35), fg, d * 0.6) } else { fg };
         let color = fg.gamma_multiply(alpha);
         match icon {
             Some(BtnIcon::Close) => {
@@ -469,20 +490,58 @@ fn button_ex(ui: &mut Ui, text: &str, icon: Option<BtnIcon>, kind: Btn, enabled:
             }
             None => {
                 let pos = body.center() - galley.size() / 2.0;
-                if matches!(kind, Btn::Link | Btn::DangerLink) && h > 0.01 {
-                    let y = pos.y + galley.size().y - 1.0;
-                    let w = galley.size().x * ease_out(h);
-                    ui.painter().line_segment([Pos2::new(pos.x, y), Pos2::new(pos.x + w, y)], Stroke::new(1.0_f32, color.gamma_multiply(0.7)));
+                if is_link && h > 0.01 {
+                    // Underline grows from the middle.
+                    let y = pos.y + galley.size().y + 1.0;
+                    let mid = pos.x + galley.size().x / 2.0;
+                    let half = galley.size().x / 2.0 * ease_out(h);
+                    ui.painter().line_segment([Pos2::new(mid - half, y), Pos2::new(mid + half, y)], Stroke::new(1.2_f32, color.gamma_multiply(0.8)));
                 }
                 ui.painter().galley_with_override_text_color(pos, galley, color);
             }
         }
-        if resp.has_focus() {
+        if resp.has_focus() && keyboard_nav(ui) {
             ui.painter().rect_stroke(rect.expand(2.0), radius + 2.0, Stroke::new(2.0_f32, ACCENT_TEXT), StrokeKind::Outside);
         }
     }
     let label = text.to_string();
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label.clone()));
+    resp
+}
+
+/// Single-line text field: rounded, with inner padding, a soft border on hover and an
+/// accent border with a faint glow while typing. `width` may be `f32::INFINITY`.
+fn text_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
+    let width = width.min(ui.available_width());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
+    // Reserve the background slot first so it is drawn below the text.
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let inner = rect.shrink2(Vec2::new(11.0, 0.0));
+    let resp = ui.put(
+        inner,
+        egui::TextEdit::singleline(text)
+            .hint_text(RichText::new(hint).color(Color32::from_gray(120)))
+            .frame(false)
+            .margin(Margin::ZERO)
+            .vertical_align(egui::Align::Center)
+            .font(FontId::proportional(14.0))
+            .text_color(TEXT)
+            .desired_width(inner.width()),
+    );
+    let ctx = ui.ctx();
+    let h = ctx.animate_bool_with_time(resp.id.with("field_hover"), resp.hovered(), 0.12);
+    let f = ctx.animate_bool_with_time(resp.id.with("field_focus"), resp.has_focus(), 0.15);
+    let fill = lerp_color(lerp_color(Color32::from_rgb(20, 20, 22), Color32::from_rgb(24, 24, 27), h), Color32::from_rgb(18, 18, 20), f);
+    let border = lerp_color(lerp_color(BORDER, Color32::from_gray(108), h), ACCENT, f);
+    let mut shapes = vec![
+        egui::Shape::rect_filled(rect, 9.0, fill),
+        egui::Shape::rect_stroke(rect, 9.0, Stroke::new(1.0_f32, border), StrokeKind::Inside),
+    ];
+    if f > 0.01 {
+        let glow = Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), (f * 70.0) as u8);
+        shapes.push(egui::Shape::rect_stroke(rect, 9.0, Stroke::new(3.0_f32, glow), StrokeKind::Outside));
+    }
+    ui.painter().set(bg, egui::Shape::Vec(shapes));
     resp
 }
 
@@ -505,7 +564,7 @@ fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let knob = Rect::from_center_size(Pos2::new(x, rect.center().y), Vec2::new(20.0 + h * 1.0 + stretch, 20.0 + h * 1.0));
     p.rect_filled(knob.translate(Vec2::new(0.0, 0.6)), 11.0, Color32::from_black_alpha(50));
     p.rect_filled(knob, 11.0, Color32::WHITE);
-    if resp.has_focus() {
+    if resp.has_focus() && keyboard_nav(ui) {
         p.rect_stroke(rect.expand(2.0), 15.0, Stroke::new(2.0_f32, ACCENT_TEXT), StrokeKind::Outside);
     }
     let state = *on;
@@ -842,14 +901,15 @@ fn nav_background(ui: &Ui, resp: &Response, rect: Rect, selected: bool) {
     let mut bg = lerp_rgba(Color32::TRANSPARENT, HOVER, h);
     bg = lerp_rgba(bg, ELEV, s);
     bg = lerp_rgba(bg, Color32::from_rgb(52, 52, 56), d);
-    let body = rect.shrink(d * 1.0);
-    ui.painter().rect_filled(body, 8.0, bg);
+    // Inset from the sidebar edges so the rounded corners show.
+    let body = rect.shrink2(Vec2::new(6.0, 2.0)).shrink(d * 1.0);
+    ui.painter().rect_filled(body, 10.0, bg);
     if s > 0.01 {
-        let hgt = (rect.height() - 20.0) * ease_out(s);
-        let bar = Rect::from_center_size(Pos2::new(rect.left() + 2.0, rect.center().y), Vec2::new(3.0, hgt));
+        let hgt = (body.height() - 18.0) * ease_out(s);
+        let bar = Rect::from_center_size(Pos2::new(body.left() + 4.0, body.center().y), Vec2::new(3.0, hgt));
         ui.painter().rect_filled(bar, 1.5, ACCENT);
     }
-    click_ripple(ui, resp, body, 8.0);
+    click_ripple(ui, resp, body, 10.0);
 }
 
 fn nav_simple(ui: &mut Ui, selected: bool, g: Glyph, title: &str) -> Response {
@@ -1216,7 +1276,7 @@ impl App {
         group(ui, Some(tr!("Anderes Gerät", "Other device")), |ui| {
             row_block(ui, true, |ui| {
                 ui.label(RichText::new(tr!("Gerätename wie in Steam (am Steam Deck: Einstellungen → System → Gerätename)", "Device name as Steam shows it (on a Steam Deck: Settings → System → Device name)")).size(12.5).color(TEXT2));
-                let te = ui.add(egui::TextEdit::singleline(&mut self.guide.new_device).hint_text(tr!("z. B. steamdeck", "e.g. steamdeck")).desired_width(280.0));
+                let te = text_field(ui, &mut self.guide.new_device, tr!("z. B. steamdeck", "e.g. steamdeck"), 280.0);
                 if te.changed() && !self.guide.new_device.trim().is_empty() {
                     self.guide.device.clear();
                 }
@@ -1465,7 +1525,7 @@ impl App {
                 }
                 if self.adding_device {
                     ui.horizontal(|ui| {
-                        let te = ui.add(egui::TextEdit::singleline(&mut self.new_name).hint_text(tr!("Name wie in Steam", "Name as in Steam")).desired_width(150.0));
+                        let te = text_field(ui, &mut self.new_name, tr!("Name wie in Steam", "Name as in Steam"), ui.available_width() - 100.0);
                         let name = self.new_name.trim().to_string();
                         let ok = !name.is_empty() && name != FALLBACK && !self.cfg.has_device(&name);
                         let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1589,13 +1649,13 @@ impl App {
         if !is_game && !p.is_fallback() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(tr!("Gerätename in Steam", "Device name in Steam")).color(TEXT2));
-                ui.add(egui::TextEdit::singleline(&mut p.device).desired_width(220.0));
+                text_field(ui, &mut p.device, "", 260.0);
             });
             ui.add_space(4.0);
         } else if is_game && p.app_id.is_empty() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(tr!("Name wie im Steam-Log", "Name as in the Steam log")).color(TEXT2));
-                ui.add(egui::TextEdit::singleline(&mut p.device).desired_width(260.0));
+                text_field(ui, &mut p.device, "", 260.0);
             });
             ui.add_space(4.0);
         }
@@ -1963,7 +2023,7 @@ impl App {
         if self.installed.is_none() {
             self.installed = Some(st.steam_dir.as_ref().map(|d| crate::steam::installed_games(std::path::Path::new(d))).unwrap_or_default());
         }
-        ui.add(egui::TextEdit::singleline(&mut self.game_search).hint_text(tr!("Suchen …", "Search …")).desired_width(f32::INFINITY));
+        text_field(ui, &mut self.game_search, tr!("Suchen …", "Search …"), f32::INFINITY);
         let q = self.game_search.trim().to_lowercase();
         let mut add: Option<(String, String)> = None;
 
@@ -2008,7 +2068,7 @@ impl App {
             row_block(ui, true, |ui| {
                 ui.label(RichText::new(tr!("Für Nicht-Steam-Spiele: der Name, wie er im Protokoll bei „Spiel erkannt“ steht.", "For non-Steam games: the name exactly as the log shows it under “Game detected”.")).size(12.5).color(TEXT2));
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.manual_game).hint_text(tr!("Name der Anwendung", "App name")).desired_width(320.0));
+                    text_field(ui, &mut self.manual_game, tr!("Name der Anwendung", "App name"), 320.0);
                     let name = self.manual_game.trim().to_string();
                     let ok = !name.is_empty() && !self.cfg.has_game("", &name);
                     if button(ui, tr!("Hinzufügen", "Add"), Btn::Secondary, ok).clicked() {
@@ -2493,6 +2553,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        track_keyboard_nav(ctx);
         if self.first_frame {
             self.first_frame = false;
             if self.start_hidden {
