@@ -60,7 +60,7 @@ Außerdem:
 - **Feste normale Auflösung**: Beim ersten Start merkt sich das Programm deine normale Auflösung und Bildrate. Nach jedem Stream kehrt der Monitor genau dahin zurück, auch wenn sich die Auflösung während des Streams geändert hat, etwa weil du den Bildschirm eingeschaltet hast. Ändern kannst du das unter Einstellungen. Mit „Automatisch“ kommt stattdessen die Auflösung zurück, die vor dem Stream eingestellt war.
 - **Testen**: Ein Profil lässt sich 20 Sekunden lang ausprobieren. Danach stellt das Programm selbst zurück.
 - **Updates**: Das Programm sieht einmal am Tag bei GitHub nach neuen Versionen, und installiert sie von selbst (das wählst du auf dem Willkommensbildschirm, Standard ist an). Schaltest du das ab, sagt es dir Bescheid und installiert auf Wunsch mit einem Klick. Während eines Streams wird nie aktualisiert. Es verbindet sich nur per HTTPS mit GitHub und zeigt beim Laden die Download-Adresse an. Installiert wird nur, wenn die Prüfsummenliste die Signatur des Projekts trägt und die Datei dazu passt. Die Portable-Version tauscht ihre Programmdatei auf dem gleichen Weg. „Selbst herunterladen“ öffnet stattdessen die Release-Seite. Eine neue Version und ein fertiges Update meldet das Programm per Windows-Benachrichtigung, mit einem grünen Punkt am Tray-Symbol und mit einem Hinweis im Fenster; jedes davon lässt sich in den Einstellungen abschalten.
-- **Läuft im Hintergrund**: Schließt du das Fenster, bleibt das Programm im Infobereich. Rechtsklick auf das Symbol zeigt Pause, Wiederherstellen und Beenden.
+- **Läuft im Hintergrund**: Schließt du das Fenster, bleibt das Programm im Infobereich. Rechtsklick auf das Symbol zeigt Pause, Wiederherstellen und Beenden. „Beenden (stellt die Anzeige wieder her)“ setzt die Anzeige vorher zurück, das schlichte „Beenden“ lässt sie, wie sie ist.
 - **Hilfe eingebaut**: Willkommensbildschirm, Einrichtungs-Assistent in vier Schritten, (i)-Erklärungen neben den Einstellungen und eine Hilfe-Seite.
 
 ## Erste Schritte
@@ -73,6 +73,10 @@ Außerdem:
 <p align="center">
   <img src="docs/screenshots/welcome-de.png" width="380" alt="Willkommensbildschirm">
   <img src="docs/screenshots/help-de.png" width="380" alt="Hilfe-Seite">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/program-de.png" width="760" alt="Programmprofil für obs64.exe mit 1920 × 1080 und 60 Hz">
 </p>
 
 ## Virtueller Bildschirm
@@ -180,8 +184,18 @@ Nein. Es liest nur die Protokolldateien von Steam und ändert Windows-Anzeigeein
 <details>
 <summary><b>Funktioniert es mit Moonlight, Sunshine oder Parsec-Streaming?</b></summary>
 
-Nein. Es erkennt nur Streams von Steam Remote Play, weil es die Protokolldateien von Steam auswertet.
+Nein. Es erkennt nur Streams von Steam Remote Play, weil es die Protokolldateien von Steam auswertet. Programmprofile funktionieren aber mit jedem Streaming-Programm: Trag dessen .exe ein (zum Beispiel `sunshine.exe`), dann gelten die Einstellungen, solange es läuft.
 </details>
+
+<details>
+<summary><b>Kann es meinen Monitor auf 60 Hz stellen, während ich mit OBS streame?</b></summary>
+
+Ja. Unter „Programme“ `obs64.exe` hinzufügen, Auflösung und 60 Hz wählen. Sobald OBS startet, stellt der Monitor um. Wird OBS beendet, kommen die alte Auflösung und Bildwiederholrate zurück. Das geht mit jedem Programm, nicht nur beim Streamen.
+</details>
+
+## Unterstützen
+
+Das Programm ist kostenlos. Wenn es dir hilft, kannst du mir [einen Kaffee spendieren](https://buymeacoffee.com/sok00). In der App steht derselbe Link in den Einstellungen und als kleine Tasse neben „Hilfe“. Einmal, drei Tage nach dem ersten Start, fragt sie danach.
 
 ## Lizenz
 

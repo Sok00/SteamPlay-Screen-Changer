@@ -6,9 +6,11 @@
 - Detection: reads Steam's log files (streaming_log.txt, remote_connections.txt); no injection into Steam or games, no admin rights, no telemetry. The only network access is an optional daily update check against the GitHub releases API.
 - Modes: "Change resolution" (switches the real monitor) or "Virtual display" (adds a virtual display via Parsec VDD, another virtual display driver or an HDMI dummy plug; the real monitor stays unchanged).
 - Profiles per device and per game; "Match device" follows the device's output size, e.g. a Steam Deck docked to a TV.
+- Program profiles (no Remote Play needed): while a chosen program runs (matched by its .exe file name, e.g. obs64.exe), the monitor gets its own resolution and refresh rate, e.g. 60 Hz while streaming with OBS; restored when it quits. Settings choose whether a Remote Play stream or a program wins (Steam by default) and which program wins when several run.
 - Restore: after the stream, on quit and after a crash; returns to a fixed normal resolution detected on first start (or, optionally, to the mode set before the stream).
 - Not supported: Moonlight, Sunshine, Parsec streaming (Steam Remote Play only). Windows 10 and 11 only.
 - Updates: notifies about new releases and can download and install them; HTTPS to GitHub hosts only, the checksum list must carry the project's ECDSA signature and the file must match it; automatic install on by default (asked on the welcome screen), never during a stream.
+- Notifications about new versions and finished updates (Windows notification, dot on the tray icon, notice in the window), each can be switched off.
 - Interface in English and German.
 
 ## Links

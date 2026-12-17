@@ -60,7 +60,7 @@ Further features:
 - **Fixed normal resolution**: on first start the program records your normal resolution and refresh rate. After every stream the monitor goes back to exactly that, even if the resolution changed during the stream (for example because you switched the screen on). You can change it in Settings, or pick "Automatic" to restore whatever was set before the stream.
 - **Test**: try a profile for 20 seconds; afterwards it switches back on its own.
 - **Updates**: the program looks for new versions on GitHub once a day, and installs them on its own (you choose this on the welcome screen, it is on by default). If you switch that off, it tells you and installs on request with one click. It never updates during a stream. It only connects to GitHub over HTTPS and shows the download address while it loads. An update is installed only if its checksum list carries the project's signature and the file matches it. The portable version swaps its program file the same way. "Download it yourself" opens the release page instead. A new version and a finished update are announced by a Windows notification, a green dot on the tray icon and a notice in the window; each of these can be switched off in Settings.
-- **Runs in the background**: closing the window keeps the program in the notification area. Right-click the icon to pause, restore or quit.
+- **Runs in the background**: closing the window keeps the program in the notification area. Right-click the icon to pause, restore or quit. "Quit (restores the display)" puts the display back first; plain "Quit" leaves it as it is.
 - **Help built in**: a welcome screen, a four-step setup assistant, (i) explanations next to settings and a help page.
 
 ## Getting started
@@ -73,6 +73,10 @@ Further features:
 <p align="center">
   <img src="docs/screenshots/welcome-en.png" width="380" alt="Welcome screen">
   <img src="docs/screenshots/help-en.png" width="380" alt="Help page">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/program-en.png" width="760" alt="Program profile for obs64.exe at 1920 × 1080 and 60 Hz">
 </p>
 
 ## Virtual display
@@ -180,8 +184,18 @@ No. It only reads Steam's log files and changes Windows display settings. Nothin
 <details>
 <summary><b>Does it work with Moonlight, Sunshine or Parsec streaming?</b></summary>
 
-No. It detects Steam Remote Play streams only, because it relies on Steam's log files.
+No. It detects Steam Remote Play streams only, because it relies on Steam's log files. Program profiles work with any streaming tool, though: add the tool's .exe (for example `sunshine.exe`) and its settings apply while it runs.
 </details>
+
+<details>
+<summary><b>Can it switch my monitor to 60 Hz while I stream with OBS?</b></summary>
+
+Yes. Under "Programs" add `obs64.exe`, pick the resolution and 60 Hz. As soon as OBS starts, the monitor switches; when OBS quits, the old resolution and refresh rate come back. This works for any program, not only for streaming.
+</details>
+
+## Support
+
+The program is free. If it helps you, you can [buy me a coffee](https://buymeacoffee.com/sok00). The app has the same link in Settings and as a small cup next to "Help", and asks once, three days after the first start.
 
 ## License
 
