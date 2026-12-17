@@ -511,6 +511,94 @@ fn button_ex(ui: &mut Ui, text: &str, icon: Option<BtnIcon>, kind: Btn, enabled:
     resp
 }
 
+/// Blends a colour towards its grey value (`t` = 0 unchanged, 1 fully grey). Works on
+/// premultiplied colours and keeps the alpha.
+fn grey(c: Color32, t: f32) -> Color32 {
+    if c == Color32::PLACEHOLDER {
+        return c;
+    }
+    let l = (0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32).round();
+    let mix = |v: u8| egui::lerp(v as f32..=l, t).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_premultiplied(mix(c.r()), mix(c.g()), mix(c.b()), c.a())
+}
+
+/// Turns every colour of an already painted shape grey.
+fn grey_shape(shape: &mut egui::Shape, t: f32) {
+    use egui::Shape;
+    let stroke = |s: &mut Stroke| s.color = grey(s.color, t);
+    let path_stroke = |s: &mut egui::epaint::PathStroke| {
+        if let egui::epaint::ColorMode::Solid(c) = &mut s.color {
+            *c = grey(*c, t);
+        }
+    };
+    match shape {
+        Shape::Vec(v) => v.iter_mut().for_each(|s| grey_shape(s, t)),
+        Shape::Circle(c) => {
+            c.fill = grey(c.fill, t);
+            stroke(&mut c.stroke);
+        }
+        Shape::Ellipse(e) => {
+            e.fill = grey(e.fill, t);
+            stroke(&mut e.stroke);
+        }
+        Shape::LineSegment { stroke: s, .. } => stroke(s),
+        Shape::Path(p) => {
+            p.fill = grey(p.fill, t);
+            path_stroke(&mut p.stroke);
+        }
+        Shape::Rect(r) => {
+            r.fill = grey(r.fill, t);
+            stroke(&mut r.stroke);
+        }
+        Shape::Text(text) => {
+            text.fallback_color = grey(text.fallback_color, t);
+            text.override_text_color = text.override_text_color.map(|c| grey(c, t));
+            stroke(&mut text.underline);
+            let galley = std::sync::Arc::make_mut(&mut text.galley);
+            for row in &mut galley.rows {
+                for v in &mut row.visuals.mesh.vertices {
+                    v.color = grey(v.color, t);
+                }
+            }
+        }
+        Shape::Mesh(m) => {
+            for v in &mut std::sync::Arc::make_mut(m).vertices {
+                v.color = grey(v.color, t);
+            }
+        }
+        Shape::QuadraticBezier(b) => {
+            b.fill = grey(b.fill, t);
+            path_stroke(&mut b.stroke);
+        }
+        Shape::CubicBezier(b) => {
+            b.fill = grey(b.fill, t);
+            path_stroke(&mut b.stroke);
+        }
+        Shape::Noop | Shape::Callback(_) => {}
+    }
+}
+
+/// Content that can be switched off: when inactive it can't be used, turns grey and gets
+/// a faint frosted veil (egui can't blur, so this stands in for it). Fades over 0.25 s.
+fn muted_region<R>(ui: &mut Ui, active: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let t = ui.ctx().animate_bool_with_time(ui.id().with("muted_region"), !active, 0.25);
+    let layer = ui.layer_id();
+    let start = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+    let inner = ui.add_enabled_ui(active, add);
+    if t > 0.001 {
+        let end = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+        ui.ctx().graphics_mut(|g| {
+            let list = g.entry(layer);
+            for i in start.0..end.0 {
+                list.mutate_shape(egui::layers::ShapeIdx(i), |cs| grey_shape(&mut cs.shape, t));
+            }
+        });
+        let veil = Color32::from_rgba_unmultiplied(BG.r(), BG.g(), BG.b(), (t * 70.0) as u8);
+        ui.painter().rect_filled(inner.response.rect.expand(4.0), 12.0, veil);
+    }
+    inner.inner
+}
+
 /// Single-line text field: rounded, with inner padding, a soft border on hover and an
 /// accent border with a faint glow while typing. `width` may be `f32::INFINITY`.
 fn text_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
@@ -535,14 +623,13 @@ fn text_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Respons
     let f = ctx.animate_bool_with_time(resp.id.with("field_focus"), resp.has_focus(), 0.15);
     let fill = lerp_color(lerp_color(Color32::from_rgb(20, 20, 22), Color32::from_rgb(24, 24, 27), h), Color32::from_rgb(18, 18, 20), f);
     let border = lerp_color(lerp_color(BORDER, Color32::from_gray(108), h), ACCENT, f);
-    let mut shapes = vec![
-        egui::Shape::rect_filled(rect, 9.0, fill),
-        egui::Shape::rect_stroke(rect, 9.0, Stroke::new(1.0_f32, border), StrokeKind::Inside),
-    ];
+    // Everything stays inside the field's rect, so nothing overlaps its neighbours.
+    let mut shapes = vec![egui::Shape::rect_filled(rect, 9.0, fill)];
     if f > 0.01 {
-        let glow = Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), (f * 70.0) as u8);
-        shapes.push(egui::Shape::rect_stroke(rect, 9.0, Stroke::new(3.0_f32, glow), StrokeKind::Outside));
+        let glow = Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), (f * 45.0) as u8);
+        shapes.push(egui::Shape::rect_stroke(rect, 9.0, Stroke::new(4.0_f32, glow), StrokeKind::Inside));
     }
+    shapes.push(egui::Shape::rect_stroke(rect, 9.0, Stroke::new(1.0 + f * 0.5, border), StrokeKind::Inside));
     ui.painter().set(bg, egui::Shape::Vec(shapes));
     resp
 }
@@ -864,8 +951,8 @@ fn nav_item(ui: &mut Ui, selected: bool, g: Glyph, tile: Color32, title: &str, s
     if live {
         p.circle_filled(Pos2::new(rect.right() - 13.0, rect.center().y), 4.0, GREEN);
     }
-    if resp.has_focus() {
-        p.rect_stroke(rect, 8.0, Stroke::new(2.0_f32, ACCENT_TEXT), StrokeKind::Inside);
+    if resp.has_focus() && keyboard_nav(ui) {
+        p.rect_stroke(rect.shrink2(Vec2::new(6.0, 2.0)), 10.0, Stroke::new(2.0_f32, ACCENT_TEXT), StrokeKind::Inside);
     }
     let t = title.to_string();
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, t.clone()));
@@ -908,11 +995,33 @@ fn nav_background(ui: &Ui, resp: &Response, rect: Rect, selected: bool) {
     ui.painter().rect_filled(body, 10.0, bg);
     if s > 0.01 {
         let hgt = (body.height() - 18.0) * ease_out(s);
-        let bar = Rect::from_center_size(Pos2::new(body.left() + 4.0, body.center().y), Vec2::new(3.0, hgt));
+        // In the free margin left of the background, clear of the icon.
+        let bar = Rect::from_center_size(Pos2::new(rect.left() + 2.5, body.center().y), Vec2::new(3.0, hgt));
         ui.painter().rect_filled(bar, 1.5, ACCENT);
     }
     click_ripple(ui, resp, body, 10.0);
 
+}
+
+/// Sidebar action like "+ Add device": same height, indent and hover as the entries,
+/// the plus centred under the icons and the text in line with the names.
+fn nav_action(ui: &mut Ui, title: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
+    nav_background(ui, &resp, rect, false);
+    let h = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
+    let color = lerp_color(ACCENT_TEXT, Color32::WHITE, h * 0.3);
+    let p = ui.painter();
+    let c = Pos2::new(rect.left() + 26.0, rect.center().y);
+    let st = Stroke::new(1.6_f32, color);
+    p.line_segment([c - Vec2::new(6.0, 0.0), c + Vec2::new(6.0, 0.0)], st);
+    p.line_segment([c - Vec2::new(0.0, 6.0), c + Vec2::new(0.0, 6.0)], st);
+    p.text(Pos2::new(rect.left() + 52.0, rect.center().y), Align2::LEFT_CENTER, title, FontId::proportional(14.0), color);
+    if resp.has_focus() && keyboard_nav(ui) {
+        p.rect_stroke(rect.shrink2(Vec2::new(6.0, 2.0)), 10.0, Stroke::new(2.0_f32, ACCENT_TEXT), StrokeKind::Inside);
+    }
+    let t = title.to_string();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, t.clone()));
+    resp
 }
 
 fn nav_simple(ui: &mut Ui, selected: bool, g: Glyph, title: &str) -> Response {
@@ -1547,10 +1656,10 @@ impl App {
                 // The input row fades in and slides into place; the link fades back in on cancel.
                 let open = ease_out(ui.ctx().animate_bool_with_time(egui::Id::new("add_device_open"), self.adding_device, 0.22));
                 if self.adding_device {
-                    ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 40.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.multiply_opacity(open);
-                        ui.add_space((1.0 - open) * 16.0);
-                        let te = text_field(ui, &mut self.new_name, tr!("Name wie in Steam", "Name as in Steam"), ui.available_width() - 100.0);
+                        ui.add_space(6.0 + (1.0 - open) * 16.0);
+                        let te = text_field(ui, &mut self.new_name, tr!("Name wie in Steam", "Name as in Steam"), ui.available_width() - 106.0);
                         if std::mem::take(&mut self.focus_new_name) {
                             te.request_focus();
                         }
@@ -1570,7 +1679,7 @@ impl App {
                 } else {
                     let r = ui.scope(|ui| {
                         ui.multiply_opacity(1.0 - open);
-                        link_button(ui, tr!("+  Gerät hinzufügen", "+  Add device"))
+                        nav_action(ui, tr!("Gerät hinzufügen", "Add device"))
                     });
                     if r.inner.clicked() {
                         self.adding_device = true;
@@ -1596,7 +1705,7 @@ impl App {
                         self.sel = Sel::Game(i);
                     }
                 }
-                if link_button(ui, tr!("+  Spiel hinzufügen", "+  Add game")).clicked() {
+                if nav_action(ui, tr!("Spiel hinzufügen", "Add game")).clicked() {
                     self.sel = Sel::AddGame;
                 }
             });
@@ -1738,7 +1847,7 @@ impl App {
             None
         };
         let enabled = p.enabled;
-        ui.add_enabled_ui(enabled, |ui| {
+        muted_region(ui, enabled, |ui| {
             section_label(ui, tr!(" Modus", " Mode"));
             segmented(ui, &mut p.mode);
             ui.add_space(10.0);
@@ -2297,7 +2406,7 @@ impl App {
                 tr!("Ohne Nachfrage, aber nie während eines Streams. Bei einer Installation für alle Benutzer fragt Windows nach Adminrechten.", "Without asking, but never during a stream. For an all-users installation Windows asks for admin rights.")
             };
             row(ui, false, tr!("Updates automatisch installieren", "Install updates automatically"), Some(hint), |ui| {
-                ui.add_enabled_ui(self.cfg.update_check, |ui| toggle(ui, &mut self.cfg.update_auto_install));
+                muted_region(ui, self.cfg.update_check, |ui| toggle(ui, &mut self.cfg.update_auto_install));
             });
             let status = match &state {
                 updater::State::Checking => tr!("Suche …", "Checking …").to_string(),
@@ -2657,8 +2766,17 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().frame(egui::Frame::default().fill(BG)).show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                egui::Frame::default().inner_margin(Margin { left: 40, right: 40, top: 28, bottom: 40 }).show(ui, |ui| {
-                    ui.set_max_width(ui.available_width().min(900.0));
+                // Centred column: grows with the window up to a readable width (the log
+                // may use more), with at least 40 px on each side.
+                let max_w = if self.sel == Sel::Log { 1400.0 } else { 960.0 };
+                let w = (ui.available_width() - 80.0).clamp(200.0, max_w);
+                let side = ((ui.available_width() - w) / 2.0).max(0.0);
+                ui.horizontal_top(|ui| {
+                ui.add_space(side);
+                ui.vertical(|ui| {
+                ui.set_width(w);
+                egui::Frame::default().inner_margin(Margin { left: 0, right: 0, top: 28, bottom: 40 }).show(ui, |ui| {
+                    ui.set_width(w);
                     ui.spacing_mut().item_spacing.y = 8.0;
                     ui.multiply_opacity(page_t);
                     ui.add_space((1.0 - page_t) * 10.0);
@@ -2672,6 +2790,8 @@ impl eframe::App for App {
                         Sel::Help => self.help_view(ui),
                         Sel::Welcome | Sel::Guide => {}
                     }
+                });
+                });
                 });
             });
         });
