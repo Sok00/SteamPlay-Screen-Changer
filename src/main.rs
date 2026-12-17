@@ -25,6 +25,7 @@ mod ffi;
 mod icon;
 mod logger;
 mod parsec;
+mod programs;
 mod steam;
 mod ui;
 mod update_key;

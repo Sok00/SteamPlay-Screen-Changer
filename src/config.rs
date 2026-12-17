@@ -27,6 +27,24 @@ pub enum VirtualSource {
     Existing,
 }
 
+/// What wins when a Remote Play stream and a program profile both want something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProgramPriority {
+    Steam,
+    Program,
+}
+
+/// Which program profile wins when several watched programs run at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProgramOrder {
+    /// The one higher up in the list
+    List,
+    /// The one that was running first
+    First,
+    /// The one started last
+    Last,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
@@ -94,6 +112,21 @@ impl Profile {
             p.height = 800;
         }
         p
+    }
+
+    /// New program profile (enabled by default): current main display size at 60 Hz.
+    pub fn new_program(exe: &str) -> Self {
+        let mut p = Self { device: exe.trim().to_string(), enabled: true, ..Default::default() };
+        if let Some(d) = crate::display::primary_display().filter(|d| d.width > 0 && !d.is_parsec()) {
+            p.width = d.width;
+            p.height = d.height;
+        }
+        p
+    }
+
+    /// Unique key of a program profile ("prog:obs64.exe")
+    pub fn program_key(&self) -> String {
+        format!("prog:{}", self.device.trim().to_lowercase())
     }
 
     /// New game profile (enabled by default).
@@ -171,6 +204,12 @@ pub struct Config {
     pub profiles: Vec<Profile>,
     /// Game profiles: take priority over device profiles
     pub games: Vec<Profile>,
+    /// Program profiles: `device` holds the .exe file name; always "change resolution"
+    pub programs: Vec<Profile>,
+    /// Stream or program first, when both want something
+    pub program_priority: ProgramPriority,
+    /// Which program wins when several run at once
+    pub program_order: ProgramOrder,
     pub start_minimized: bool,
     pub viewer_fps: u32,
     pub hotkey_enabled: bool,
@@ -230,6 +269,9 @@ impl Default for Config {
         Self {
             profiles: vec![Profile::new(FALLBACK)],
             games: Vec::new(),
+            programs: Vec::new(),
+            program_priority: ProgramPriority::Steam,
+            program_order: ProgramOrder::List,
             start_minimized: false,
             viewer_fps: 30,
             hotkey_enabled: true,
@@ -279,6 +321,27 @@ impl Config {
             }
         }
         self.profile_for(device).map(|p| (p.clone(), p.key(false)))
+    }
+
+    /// Profile of the running program that wins, by the chosen rule. `running` maps the
+    /// lowercase .exe name to the order it was first seen in (higher = started later).
+    pub fn program_profile(&self, running: &std::collections::HashMap<String, u64>) -> Option<(Profile, String)> {
+        let mut live = self
+            .programs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.enabled && p.mode == ProfileMode::Resolution)
+            .filter_map(|(i, p)| running.get(&p.device.trim().to_lowercase()).map(|seen| (i, *seen, p)));
+        let hit = match self.program_order {
+            ProgramOrder::List => live.next(),
+            ProgramOrder::First => live.min_by_key(|(i, seen, _)| (*seen, *i)),
+            ProgramOrder::Last => live.max_by_key(|(i, seen, _)| (*seen, std::cmp::Reverse(*i))),
+        };
+        hit.map(|(_, _, p)| (p.clone(), p.program_key()))
+    }
+
+    pub fn has_program(&self, exe: &str) -> bool {
+        self.programs.iter().any(|p| p.device.trim().eq_ignore_ascii_case(exe.trim()))
     }
 
     pub fn has_game(&self, app_id: &str, name: &str) -> bool {
@@ -418,5 +481,43 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod program_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn cfg(order: ProgramOrder) -> Config {
+        let mut c = Config { program_order: order, ..Default::default() };
+        for name in ["obs64.exe", "Game.exe", "off.exe"] {
+            let mut p = Profile { device: name.into(), enabled: true, ..Default::default() };
+            p.hz = 60;
+            c.programs.push(p);
+        }
+        c.programs[2].enabled = false;
+        c
+    }
+
+    #[test]
+    fn program_rules() {
+        // game.exe started first, obs64.exe second; off.exe runs but is switched off
+        let running: HashMap<String, u64> = [("game.exe".into(), 1), ("obs64.exe".into(), 2), ("off.exe".into(), 3)].into();
+        let pick = |o| cfg(o).program_profile(&running).map(|(_, k)| k);
+        assert_eq!(pick(ProgramOrder::List).as_deref(), Some("prog:obs64.exe"));
+        assert_eq!(pick(ProgramOrder::First).as_deref(), Some("prog:game.exe"));
+        assert_eq!(pick(ProgramOrder::Last).as_deref(), Some("prog:obs64.exe"));
+        let only_off: HashMap<String, u64> = [("off.exe".into(), 1)].into();
+        assert_eq!(cfg(ProgramOrder::List).program_profile(&only_off), None);
+        assert_eq!(cfg(ProgramOrder::List).program_profile(&HashMap::new()), None);
+    }
+
+    #[test]
+    fn old_config_gets_program_defaults() {
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert!(c.programs.is_empty());
+        assert_eq!(c.program_priority, ProgramPriority::Steam);
+        assert_eq!(c.program_order, ProgramOrder::List);
     }
 }

@@ -2,7 +2,7 @@
 //! User interface (egui) following the UI concept: sidebar with devices and games,
 //! grouped settings, switches, mode control and a display sketch.
 
-use crate::config::{self, Config, HomeDisplay, Profile, ProfileMode, VirtualSource, FALLBACK};
+use crate::config::{self, Config, HomeDisplay, Profile, ProfileMode, ProgramOrder, ProgramPriority, VirtualSource, FALLBACK};
 use crate::controller::{Command, Shared, Status, TEST_SECONDS};
 use crate::display::{self, DisplayInfo, Mode};
 use crate::parsec;
@@ -85,13 +85,24 @@ enum Sel {
     Device(usize),
     Game(usize),
     AddGame,
+    Program(usize),
+    AddProgram,
     Settings,
     Log,
     Help,
 }
 
+/// Which list a profile page shows.
+#[derive(Clone, Copy, PartialEq)]
+enum PKind {
+    Device,
+    Game,
+    Program,
+}
+
 #[derive(Clone, Copy)]
 enum Glyph {
+    Program,
     Handheld,
     Pc,
     All,
@@ -125,6 +136,10 @@ pub struct App {
     new_name: String,
     game_search: String,
     manual_game: String,
+    program_search: String,
+    manual_program: String,
+    /// Programs with a window, for "Add program" (filled when the page opens)
+    windowed: Option<Vec<String>>,
     installed: Option<Vec<(String, String)>>,
     info: Option<(String, bool)>,
     guide: Guide,
@@ -710,6 +725,14 @@ fn info_text(title: &str) -> Option<&'static str> {
             "Auflösung ändern: Dein Monitor läuft während des Streams in einer anderen Auflösung. Das ist die einfachste und zuverlässigste Variante.\n\nVirtueller Bildschirm: Steam streamt einen zusätzlichen, unsichtbaren Bildschirm. Dein Monitor bleibt unverändert, und das Vorschaufenster zeigt dir, was gestreamt wird.",
             "Change resolution: your monitor runs at a different resolution while you stream. It's the simplest and most reliable option.\n\nVirtual display: Steam streams an extra, invisible display. Your monitor stays untouched, and a preview window shows you what's being streamed."
         ),
+        "Programme" | "Programs" => tr!(
+            "Für alles außerhalb von Remote Play, etwa OBS beim Streamen auf Twitch: Solange das Programm läuft, gilt seine Auflösung und Bildwiederholrate. Wird es beendet, kommt die alte Anzeige zurück.\n\nErkannt wird das Programm am Dateinamen der .exe. Was gilt, wenn zugleich ein Stream oder mehrere Programme laufen, legst du in den Einstellungen fest.",
+            "For anything outside Remote Play, such as OBS while streaming to Twitch: while the program runs, its resolution and refresh rate apply. When it quits, your old display comes back.\n\nThe program is recognised by the file name of its .exe. Settings decide what applies when a stream or several programs run at the same time."
+        ),
+        "Während das Programm läuft" | "While the program runs" => tr!(
+            "Eine Skizze deiner echten Bildschirme. Blau markiert, was sich ändert, solange das Programm läuft. Danach stellt das Programm alles wieder her.",
+            "A sketch of your actual displays. Blue marks what changes while the program runs. Afterwards the app puts everything back."
+        ),
         "Während des Streams" | "While streaming" => tr!(
             "Eine Skizze deiner echten Bildschirme. Blau markiert, was während des Streams zu sehen ist bzw. gestreamt wird. Danach stellt das Programm alles wieder her.",
             "A sketch of your actual displays. Blue marks what's shown or streamed during the stream. Afterwards the app puts everything back."
@@ -933,6 +956,12 @@ fn glyph(p: &egui::Painter, c: Pos2, g: Glyph, color: Color32) {
             p.rect_stroke(r(-8.5, -7.0, 2.5, 1.5), 2.0, s, StrokeKind::Middle);
             p.rect_stroke(r(-2.5, -1.5, 8.5, 7.0), 2.0, s, StrokeKind::Middle);
         }
+        Glyph::Program => {
+            // a window with a title bar
+            p.rect_stroke(r(-9.0, -7.0, 9.0, 7.0), 2.5, s, StrokeKind::Middle);
+            p.line_segment([Pos2::new(c.x - 9.0, c.y - 3.0), Pos2::new(c.x + 9.0, c.y - 3.0)], s);
+            p.circle_filled(Pos2::new(c.x - 6.0, c.y - 5.0), 0.9, color);
+        }
         Glyph::Game => {
             p.rect_stroke(r(-9.0, -5.0, 9.0, 6.0), 5.0, s, StrokeKind::Middle);
             p.line_segment([Pos2::new(c.x - 5.5, c.y + 0.5), Pos2::new(c.x - 1.5, c.y + 0.5)], s);
@@ -1048,6 +1077,15 @@ fn nav_action(ui: &mut Ui, title: &str) -> Response {
     let t = title.to_string();
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, t.clone()));
     resp
+}
+
+/// Sidebar line for a program profile, with the refresh rate (the usual reason for one).
+fn program_summary(p: &Profile) -> String {
+    if p.enabled {
+        format!("{} × {} @ {} Hz", p.width, p.height, p.hz)
+    } else {
+        tr!("Aus", "Off").into()
+    }
 }
 
 fn nav_simple(ui: &mut Ui, selected: bool, g: Glyph, title: &str) -> Response {
@@ -1197,6 +1235,9 @@ impl App {
             new_name: String::new(),
             game_search: String::new(),
             manual_game: String::new(),
+            program_search: String::new(),
+            manual_program: String::new(),
+            windowed: None,
             installed: None,
             info: None,
             guide: Guide::default(),
@@ -1205,7 +1246,7 @@ impl App {
         .with_start_page()
     }
 
-    /// Developer aid for screenshots: `SPSC_PAGE=help|settings|log|game|addgame|adddevice|guide|welcome`
+    /// Developer aid for screenshots: `SPSC_PAGE=help|settings|log|game|addgame|program|addprogram|adddevice|guide|welcome`
     /// opens the app on that page.
     fn with_start_page(mut self) -> Self {
         let page = std::env::var("SPSC_PAGE").unwrap_or_default().to_ascii_lowercase();
@@ -1214,6 +1255,12 @@ impl App {
             "settings" => Sel::Settings,
             "log" => Sel::Log,
             "addgame" => Sel::AddGame,
+            "addprogram" => {
+                // Made-up list: screenshots must not show what runs on this PC.
+                self.windowed = Some(["Discord.exe", "obs64.exe", "Spotify.exe"].map(String::from).to_vec());
+                Sel::AddProgram
+            }
+            "program" if !self.cfg.programs.is_empty() => Sel::Program(0),
             "adddevice" => {
                 self.adding_device = true;
                 self.new_name = std::env::var("SPSC_TEXT").unwrap_or_default();
@@ -1649,6 +1696,7 @@ impl App {
         match self.sel {
             Sel::Device(i) if i >= self.cfg.profiles.len() => self.sel = Sel::Device(0),
             Sel::Game(i) if i >= self.cfg.games.len() => self.sel = Sel::Device(0),
+            Sel::Program(i) if i >= self.cfg.programs.len() => self.sel = Sel::Device(0),
             _ => {}
         }
     }
@@ -1662,6 +1710,8 @@ impl App {
         } else if let Some(a) = st.applied.as_ref().filter(|a| a.is_test) {
             let _ = a;
             (ACCENT, tr!("Test läuft", "Test running").to_string(), trf!("Zurück in {} s", "Back in {} s", st.test_remaining.unwrap_or(0)))
+        } else if let Some(prog) = st.applied.as_ref().and_then(|a| a.program.clone()) {
+            (GREEN, tr!("Programm aktiv", "Program active").to_string(), trf!("{prog} läuft", "{prog} is running"))
         } else if st.applied.is_some() {
             let sub = match &st.stream_game {
                 Some(g) => format!("{}: {}", st.stream_device, g),
@@ -1794,6 +1844,29 @@ impl App {
                 if nav_action(ui, tr!("Spiel hinzufügen", "Add game")).clicked() {
                     self.sel = Sel::AddGame;
                 }
+
+                ui.add_space(10.0);
+                section_label(ui, tr!("   Programme", "   Programs"));
+                if self.cfg.programs.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(RichText::new(tr!("Eigene Anzeige, solange ein Programm läuft", "Own display while a program runs")).size(12.0).color(TEXT2));
+                    });
+                }
+                for i in 0..self.cfg.programs.len() {
+                    let g = &self.cfg.programs[i];
+                    let live = st.applied.as_ref().is_some_and(|a| a.profile_key == g.program_key());
+                    let tile = if g.enabled { ACCENT } else { OFF };
+                    let sub_color = if g.enabled { ACCENT_TEXT } else { TEXT2 };
+                    let sub = program_summary(g);
+                    if nav_item(ui, self.sel == Sel::Program(i), Glyph::Program, tile, &g.title(), &sub, sub_color, live).clicked() {
+                        self.sel = Sel::Program(i);
+                    }
+                }
+                if nav_action(ui, tr!("Programm hinzufügen", "Add program")).clicked() {
+                    self.windowed = None;
+                    self.sel = Sel::AddProgram;
+                }
             });
 
         // Bottom: help, settings and log
@@ -1832,10 +1905,27 @@ impl App {
         });
     }
 
-    fn profile_view(&mut self, ui: &mut Ui, st: &Status, is_game: bool, idx: usize) {
-        let mut p = if is_game { self.cfg.games[idx].clone() } else { self.cfg.profiles[idx].clone() };
-        let key = p.key(is_game);
-        let detail = if is_game {
+    fn profile_view(&mut self, ui: &mut Ui, st: &Status, kind: PKind, idx: usize) {
+        let is_game = kind == PKind::Game;
+        let is_prog = kind == PKind::Program;
+        let mut p = match kind {
+            PKind::Device => self.cfg.profiles[idx].clone(),
+            PKind::Game => self.cfg.games[idx].clone(),
+            PKind::Program => self.cfg.programs[idx].clone(),
+        };
+        if is_prog {
+            // Programs run on this PC: only "change resolution", always fixed.
+            p.mode = ProfileMode::Resolution;
+            p.auto_res = false;
+        }
+        let key = if is_prog { p.program_key() } else { p.key(is_game) };
+        let detail = if is_prog {
+            if st.programs_running.iter().any(|n| n.eq_ignore_ascii_case(p.device.trim())) {
+                tr!("Läuft gerade", "Running now").to_string()
+            } else {
+                tr!("Gilt, sobald das Programm startet, bis es beendet wird", "Applies when the program starts, until it quits").to_string()
+            }
+        } else if is_game {
             if p.app_id.is_empty() {
                 tr!("Eigene Anwendung, erkannt am Namen", "Custom app, matched by name").to_string()
             } else {
@@ -1848,11 +1938,13 @@ impl App {
         } else {
             tr!("Im Netzwerk gefunden", "Found on your network").to_string()
         };
-        let switch_label = if is_game { tr!("Profil aktiv", "Profile on") } else { tr!("Bei Stream anwenden", "Use when streaming") };
+        let switch_label = if is_game || is_prog { tr!("Profil aktiv", "Profile on") } else { tr!("Bei Stream anwenden", "Use when streaming") };
         Self::header(ui, &p.title(), &detail, |ui| {
             egui::Frame::default().fill(CELL).corner_radius(10).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    toggle(ui, &mut p.enabled).on_hover_text(if is_game {
+                    toggle(ui, &mut p.enabled).on_hover_text(if is_prog {
+                        tr!("Wenn eingeschaltet, gilt diese Einstellung, solange das Programm läuft.", "When on, these settings apply while the program runs.")
+                    } else if is_game {
                         tr!("Wenn eingeschaltet, bekommt dieses Spiel beim Start über Remote Play diese Einstellung.", "When on, this game gets these settings when started via Remote Play.")
                     } else {
                         tr!("Wenn eingeschaltet, gilt das Profil bei jedem Stream zu diesem Gerät.", "When on, this profile applies whenever you stream to this device.")
@@ -1860,7 +1952,12 @@ impl App {
                     ui.label(switch_label);
                     info_icon(
                         ui,
-                        if is_game {
+                        if is_prog {
+                            tr!(
+                                "Eingeschaltet: Startet das Programm, gilt die Einstellung unten. Wird es beendet, kommt die alte Anzeige zurück. Ausgeschaltet: Das Profil wird ignoriert.",
+                                "On: when the program starts, the settings below apply; when it quits, your old display comes back. Off: the profile is ignored."
+                            )
+                        } else if is_game {
                             tr!(
                                 "Eingeschaltet: Startest du dieses Spiel über Remote Play, gelten diese Einstellungen statt der des Geräts. Ausgeschaltet: Das Profil wird ignoriert.",
                                 "On: start this game via Remote Play and these settings replace the device's. Off: the profile is ignored."
@@ -1877,7 +1974,13 @@ impl App {
         });
         ui.add_space(12.0);
 
-        if !is_game && !p.is_fallback() {
+        if is_prog {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tr!("Dateiname der .exe", "File name of the .exe")).color(TEXT2));
+                text_field(ui, &mut p.device, "obs64.exe", 260.0);
+            });
+            ui.add_space(4.0);
+        } else if !is_game && !p.is_fallback() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(tr!("Gerätename in Steam", "Device name in Steam")).color(TEXT2));
                 text_field(ui, &mut p.device, "", 260.0);
@@ -1914,12 +2017,19 @@ impl App {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.label(RichText::new(trf!("Stream läuft: {summary}", "Streaming: {summary}")).family(sb()));
-                            ui.label(
-                                RichText::new(trf!("Seit {since} Uhr. Endet der Stream, kommt die alte Anzeige zurück.", "Since {since}. Your old display comes back when the stream ends."))
-                                    .size(12.5)
-                                    .color(GREEN_TEXT),
-                            );
+                            let (head, foot) = if is_prog {
+                                (
+                                    trf!("Programm läuft: {summary}", "Program running: {summary}"),
+                                    trf!("Seit {since} Uhr. Wird das Programm beendet, kommt die alte Anzeige zurück.", "Since {since}. Your old display comes back when the program quits."),
+                                )
+                            } else {
+                                (
+                                    trf!("Stream läuft: {summary}", "Streaming: {summary}"),
+                                    trf!("Seit {since} Uhr. Endet der Stream, kommt die alte Anzeige zurück.", "Since {since}. Your old display comes back when the stream ends."),
+                                )
+                            };
+                            ui.label(RichText::new(head).family(sb()));
+                            ui.label(RichText::new(foot).size(12.5).color(GREEN_TEXT));
                         });
                     });
                 });
@@ -1927,7 +2037,7 @@ impl App {
             ui.add_space(8.0);
         }
 
-        let is_device = !is_game && !p.is_fallback();
+        let is_device = kind == PKind::Device && !p.is_fallback();
         let known = if is_device {
             st.last_outputs.iter().find(|(k, _)| k.eq_ignore_ascii_case(&p.device)).map(|(_, v)| *v)
         } else {
@@ -1935,12 +2045,15 @@ impl App {
         };
         let enabled = p.enabled;
         muted_region(ui, enabled, |ui| {
-            section_label(ui, tr!(" Modus", " Mode"));
-            segmented(ui, &mut p.mode);
-            ui.add_space(10.0);
-            self.sketch_card(ui, &p.with_client_size(known));
+            if !is_prog {
+                section_label(ui, tr!(" Modus", " Mode"));
+                segmented(ui, &mut p.mode);
+                ui.add_space(10.0);
+            }
+            let sketch_title = if is_prog { tr!("Während das Programm läuft", "While the program runs") } else { tr!("Während des Streams", "While streaming") };
+            self.sketch_card(ui, &p.with_client_size(known), sketch_title);
             match p.mode {
-                ProfileMode::Resolution => self.resolution_group(ui, &mut p, known, is_device),
+                ProfileMode::Resolution => self.resolution_group(ui, &mut p, known, is_device, !is_prog),
                 ProfileMode::Virtual => self.virtual_groups(ui, &mut p, st, known, is_device),
             }
         });
@@ -1971,18 +2084,49 @@ impl App {
             ui.label(RichText::new(msg).color(if *ok { GREEN } else { RED }));
         }
 
+        // Order matters only when the list decides between programs.
+        if is_prog && self.cfg.program_order == ProgramOrder::List && self.cfg.programs.len() > 1 {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(trf!("Platz {} von {} in der Liste. Weiter oben gewinnt.", "Position {} of {} in the list. Higher up wins.", idx + 1, self.cfg.programs.len())).size(12.5).color(TEXT2));
+                if button(ui, tr!("Nach oben", "Move up"), Btn::Link, idx > 0).clicked() {
+                    self.cfg.programs.swap(idx, idx - 1);
+                    self.sel = Sel::Program(idx - 1);
+                    return;
+                }
+                if button(ui, tr!("Nach unten", "Move down"), Btn::Link, idx + 1 < self.cfg.programs.len()).clicked() {
+                    self.cfg.programs.swap(idx, idx + 1);
+                    self.sel = Sel::Program(idx + 1);
+                    return;
+                }
+            });
+            if self.sel != Sel::Program(idx) {
+                return;
+            }
+        }
+
         // save or remove
-        let list = if is_game { &self.cfg.games } else { &self.cfg.profiles };
+        let list = match kind {
+            PKind::Device => &self.cfg.profiles,
+            PKind::Game => &self.cfg.games,
+            PKind::Program => &self.cfg.programs,
+        };
         let dup = !p.is_fallback()
             && list.iter().enumerate().any(|(i, o)| {
-                i != idx && o.device.eq_ignore_ascii_case(&p.device) && (!is_game || o.app_id == p.app_id)
+                i != idx && o.device.trim().eq_ignore_ascii_case(p.device.trim()) && (!is_game || o.app_id == p.app_id)
             });
         if dup {
             ui.label(RichText::new(tr!("Dieser Name ist schon vergeben.", "That name is already taken.")).color(RED));
         } else if p.device.trim().is_empty() {
             ui.label(RichText::new(tr!("Bitte einen Namen eingeben.", "Please enter a name.")).color(RED));
+        } else if is_prog && !crate::programs::valid_exe_name(&p.device) {
+            ui.label(RichText::new(tr!("Nur der Dateiname, der auf .exe endet, ohne Ordner, z. B. obs64.exe.", "Just the file name ending in .exe, no folder, e.g. obs64.exe.")).color(RED));
         } else {
-            let list = if is_game { &mut self.cfg.games } else { &mut self.cfg.profiles };
+            let list = match kind {
+                PKind::Device => &mut self.cfg.profiles,
+                PKind::Game => &mut self.cfg.games,
+                PKind::Program => &mut self.cfg.programs,
+            };
             if list[idx] != p {
                 list[idx] = p.clone();
             }
@@ -1991,10 +2135,10 @@ impl App {
             ui.add_space(24.0);
             let r = button(ui, tr!("Profil entfernen", "Remove profile"), Btn::DangerLink, true);
             if r.clicked() {
-                if is_game {
-                    self.cfg.games.remove(idx);
-                } else {
-                    self.cfg.profiles.remove(idx);
+                match kind {
+                    PKind::Device => drop(self.cfg.profiles.remove(idx)),
+                    PKind::Game => drop(self.cfg.games.remove(idx)),
+                    PKind::Program => drop(self.cfg.programs.remove(idx)),
                 }
                 self.sel = Sel::Device(0);
             }
@@ -2002,7 +2146,7 @@ impl App {
     }
 
     /// Sketch: the real displays and, if used, the virtual one, to scale.
-    fn sketch_card(&mut self, ui: &mut Ui, p: &Profile) {
+    fn sketch_card(&mut self, ui: &mut Ui, p: &Profile, title: &str) {
         let physical: Vec<DisplayInfo> = self
             .displays
             .iter()
@@ -2014,7 +2158,7 @@ impl App {
         } else {
             physical.iter().find(|d| (!p.monitor_id.is_empty() && d.monitor_id == p.monitor_id) || d.device == p.monitor_device).map(|d| d.device.clone())
         };
-        group(ui, Some(tr!("Während des Streams", "While streaming")), |ui| {
+        group(ui, Some(title), |ui| {
             egui::Frame::default().inner_margin(Margin::symmetric(20, 16)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 160.0), Sense::hover());
@@ -2071,7 +2215,7 @@ impl App {
         });
     }
 
-    fn resolution_group(&mut self, ui: &mut Ui, p: &mut Profile, known: Option<(u32, u32)>, is_device: bool) {
+    fn resolution_group(&mut self, ui: &mut Ui, p: &mut Profile, known: Option<(u32, u32)>, is_device: bool, show_source: bool) {
         let attached: Vec<DisplayInfo> = self.displays.iter().filter(|d| d.attached && !d.is_parsec()).cloned().collect();
         let resolved = attached
             .iter()
@@ -2091,8 +2235,10 @@ impl App {
         let res_title = if p.auto_res { tr!("Ersatz-Auflösung", "Fallback resolution") } else { tr!("Auflösung", "Resolution") };
         let res_hint = if p.auto_res { Some(tr!("Gilt, bis die Ausgabe des Geräts bekannt ist", "Used until the device's output is known")) } else { None };
         group(ui, Some(tr!("Anzeige", "Display")), |ui| {
-            res_source_row(ui, p, known, is_device);
-            row(ui, false, tr!("Umzustellender Monitor", "Monitor to switch"), None, |ui| {
+            if show_source {
+                res_source_row(ui, p, known, is_device);
+            }
+            row(ui, !show_source, tr!("Umzustellender Monitor", "Monitor to switch"), None, |ui| {
                 let current = match &resolved {
                     Some(d) => d.label(),
                     None => tr!("Aktueller Hauptbildschirm", "Current main display").into(),
@@ -2139,7 +2285,11 @@ impl App {
         });
         ui.add_space(4.0);
         ui.label(
-            RichText::new(tr!("Nur vorübergehend: Nach dem Stream, beim Beenden und nach einem Neustart des Programms bekommt der Monitor seine alte Auflösung zurück.", "Only temporary: after the stream, on quit and after restarting the app, the monitor gets its old resolution back."))
+            RichText::new(if show_source {
+                tr!("Nur vorübergehend: Nach dem Stream, beim Beenden und nach einem Neustart des Programms bekommt der Monitor seine alte Auflösung zurück.", "Only temporary: after the stream, on quit and after restarting the app, the monitor gets its old resolution back.")
+            } else {
+                tr!("Nur vorübergehend: Wird das Programm beendet, bekommt der Monitor seine alte Auflösung und Bildwiederholrate zurück.", "Only temporary: when the program quits, the monitor gets its old resolution and refresh rate back.")
+            })
                 .size(12.5)
                 .color(TEXT2),
         );
@@ -2316,6 +2466,94 @@ impl App {
         }
     }
 
+    fn add_program_view(&mut self, ui: &mut Ui) {
+        Self::header(
+            ui,
+            tr!("Programm hinzufügen", "Add program"),
+            tr!("Solange dieses Programm läuft, gilt eine eigene Auflösung und Bildwiederholrate. Danach kommt die alte Anzeige zurück.", "While this program runs, it gets its own resolution and refresh rate. Afterwards your old display comes back."),
+            |_| {},
+        );
+        ui.add_space(12.0);
+        let windowed = self.windowed.get_or_insert_with(crate::programs::windowed).clone();
+        text_field(ui, &mut self.program_search, tr!("Suchen …", "Search …"), f32::INFINITY);
+        let q = self.program_search.trim().to_lowercase();
+        let mut add: Option<String> = None;
+        let shown: Vec<&String> = windowed.iter().filter(|n| q.is_empty() || n.to_lowercase().contains(&q)).collect();
+        group(ui, Some(tr!("Gerade geöffnet", "Open right now")), |ui| {
+            if shown.is_empty() {
+                row_block(ui, true, |ui| {
+                    ui.label(RichText::new(tr!("Keine passenden Programme. Starte das Programm, dann erscheint es hier.", "No matching programs. Start the program and it shows up here.")).color(TEXT2));
+                });
+            }
+            for (i, name) in shown.iter().enumerate() {
+                let exists = self.cfg.has_program(name);
+                row(ui, i == 0, name, None, |ui| {
+                    if exists {
+                        ui.label(RichText::new(tr!("Vorhanden", "Added")).color(TEXT2));
+                    } else if secondary_button(ui, tr!("Hinzufügen", "Add")).clicked() {
+                        add = Some((*name).clone());
+                    }
+                });
+            }
+            row_block(ui, false, |ui| {
+                if link_button(ui, tr!("Liste neu laden", "Reload list")).clicked() {
+                    self.windowed = None;
+                }
+            });
+        });
+        group(ui, Some(tr!("Von Hand eintragen", "Enter by hand")), |ui| {
+            row_block(ui, true, |ui| {
+                ui.label(RichText::new(tr!("Der Dateiname der .exe, ohne Ordner. Im Task-Manager unter Details zu finden.", "The file name of the .exe, without a folder. Task Manager shows it under Details.")).size(12.5).color(TEXT2));
+                ui.horizontal(|ui| {
+                    text_field(ui, &mut self.manual_program, "obs64.exe", 320.0);
+                    let name = self.manual_program.trim().to_string();
+                    let ok = crate::programs::valid_exe_name(&name) && !self.cfg.has_program(&name);
+                    if button(ui, tr!("Hinzufügen", "Add"), Btn::Secondary, ok).clicked() {
+                        add = Some(name);
+                        self.manual_program.clear();
+                    }
+                });
+            });
+        });
+        if let Some(name) = add {
+            self.cfg.programs.push(Profile::new_program(&name));
+            self.sel = Sel::Program(self.cfg.programs.len() - 1);
+            self.program_search.clear();
+        }
+    }
+
+    /// Settings: which wins between stream and programs, and between programs.
+    fn programs_group(&mut self, ui: &mut Ui) {
+        group(ui, Some(tr!("Programme", "Programs")), |ui| {
+            row(ui, true, tr!("Vorrang", "Comes first"), Some(tr!("Was gilt, wenn ein Remote-Play-Stream läuft und zugleich ein Programm mit Profil.", "What applies when a Remote Play stream and a program with a profile run at the same time.")), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if chip(ui, self.cfg.program_priority == ProgramPriority::Program, tr!("Programm", "Program")).clicked() {
+                    self.cfg.program_priority = ProgramPriority::Program;
+                }
+                if chip(ui, self.cfg.program_priority == ProgramPriority::Steam, tr!("Steam Remote Play", "Steam Remote Play")).clicked() {
+                    self.cfg.program_priority = ProgramPriority::Steam;
+                }
+            });
+            let hint = match self.cfg.program_order {
+                ProgramOrder::List => tr!("Das Programm weiter oben in der Liste gewinnt.", "The program higher up in the list wins."),
+                ProgramOrder::First => tr!("Das zuerst gestartete Programm behält seine Einstellung, bis es beendet wird.", "The program started first keeps its settings until it quits."),
+                ProgramOrder::Last => tr!("Das zuletzt gestartete Programm gewinnt.", "The program started last wins."),
+            };
+            row(ui, false, tr!("Mehrere Programme gleichzeitig", "Several programs at once"), Some(hint), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (o, label) in [
+                    (ProgramOrder::Last, tr!("Zuletzt gestartet", "Started last")),
+                    (ProgramOrder::First, tr!("Zuerst gestartet", "Started first")),
+                    (ProgramOrder::List, tr!("Reihenfolge der Liste", "List order")),
+                ] {
+                    if chip(ui, self.cfg.program_order == o, label).clicked() {
+                        self.cfg.program_order = o;
+                    }
+                }
+            });
+        });
+    }
+
     // ------------------------------------------------------------- settings
 
     fn settings_view(&mut self, ui: &mut Ui, st: &Status) {
@@ -2343,6 +2581,7 @@ impl App {
             }
         }
         self.home_group(ui);
+        self.programs_group(ui);
         self.updates_group(ui, &st);
         self.notifications_group(ui);
         group(ui, Some(tr!("Vorschau des virtuellen Bildschirms", "Virtual display preview")), |ui| {
@@ -2918,9 +3157,11 @@ impl eframe::App for App {
                     ui.add_space((1.0 - page_t) * 10.0);
                     self.update_banner(ui, &st);
                     match self.sel {
-                        Sel::Device(i) => self.profile_view(ui, &st, false, i),
-                        Sel::Game(i) => self.profile_view(ui, &st, true, i),
+                        Sel::Device(i) => self.profile_view(ui, &st, PKind::Device, i),
+                        Sel::Game(i) => self.profile_view(ui, &st, PKind::Game, i),
                         Sel::AddGame => self.add_game_view(ui, &st),
+                        Sel::Program(i) => self.profile_view(ui, &st, PKind::Program, i),
+                        Sel::AddProgram => self.add_program_view(ui),
                         Sel::Settings => self.settings_view(ui, &st),
                         Sel::Log => self.log_view(ui),
                         Sel::Help => self.help_view(ui),

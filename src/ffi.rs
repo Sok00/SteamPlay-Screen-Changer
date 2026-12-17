@@ -322,6 +322,9 @@ extern "system" {
     pub fn IsIconic(hWnd: HWND) -> BOOL;
     pub fn IsWindow(hWnd: HWND) -> BOOL;
     pub fn IsWindowVisible(hWnd: HWND) -> BOOL;
+    pub fn EnumWindows(lpEnumFunc: unsafe extern "system" fn(HWND, isize) -> BOOL, lParam: isize) -> BOOL;
+    pub fn GetWindow(hWnd: HWND, uCmd: u32) -> HWND;
+    pub fn GetWindowTextLengthW(hWnd: HWND) -> i32;
     pub fn GetForegroundWindow() -> HWND;
     pub fn SetForegroundWindow(hWnd: HWND) -> BOOL;
     pub fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> HWND;

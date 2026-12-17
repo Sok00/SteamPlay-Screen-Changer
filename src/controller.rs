@@ -2,7 +2,7 @@
 //! Background thread: watches Steam, applies profiles and restores the display.
 //! Runs independently of the UI (also while the window is hidden).
 
-use crate::config::{Config, HomeDisplay, Profile, ProfileMode, RestoreState, VirtualSource};
+use crate::config::{Config, HomeDisplay, Profile, ProfileMode, ProgramPriority, RestoreState, VirtualSource};
 use crate::display::{self, DisplayInfo, Mode};
 use crate::ffi::RECT;
 use crate::logger::log;
@@ -10,6 +10,7 @@ use crate::parsec::{self, ParsecVdd};
 use crate::steam::{GameRef, SteamEvent, SteamWatcher};
 use crate::viewer::Viewer;
 use crate::winutil;
+use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -40,6 +41,8 @@ pub struct AppliedInfo {
     pub since: String,
     pub is_virtual: bool,
     pub is_test: bool,
+    /// .exe name when a program profile is applied
+    pub program: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -56,6 +59,8 @@ pub struct Status {
     pub recent_games: Vec<(String, String)>,
     pub paused: bool,
     pub applied: Option<AppliedInfo>,
+    /// Watched programs running now (lowercase .exe names)
+    pub programs_running: Vec<String>,
     pub test_remaining: Option<u64>,
     pub known_devices: Vec<String>,
     pub parsec_installed: bool,
@@ -83,8 +88,10 @@ struct Active {
     profile: Profile,
     key: String,
     since: String,
-    /// Device the profile was applied for (`None` = test)
+    /// Device the profile was applied for (`None` = test or program)
     for_device: Option<String>,
+    /// Program the profile was applied for
+    program: Option<String>,
     summary: String,
     kind: Kind,
 }
@@ -99,6 +106,22 @@ struct Worker {
     last_error: Option<String>,
     parsec_installed: bool,
     paused: bool,
+    /// Current stream (device, game), set from Steam's events
+    stream: Option<(String, Option<GameRef>)>,
+    /// Watched programs that run now: lowercase .exe name → order first seen
+    running: HashMap<String, u64>,
+    seen_counter: u64,
+    /// Don't apply this profile again on its own (it failed, or was undone by hand)
+    /// until something else is wanted
+    hold_key: Option<String>,
+}
+
+/// What should be applied right now.
+struct Want {
+    profile: Profile,
+    key: String,
+    device: Option<String>,
+    program: Option<String>,
 }
 
 pub fn spawn(cfg: Config, shared: Shared) -> Sender<Command> {
@@ -127,6 +150,10 @@ pub fn spawn(cfg: Config, shared: Shared) -> Sender<Command> {
             last_error: None,
             parsec_installed: parsec::is_installed(),
             paused: false,
+            stream: None,
+            running: HashMap::new(),
+            seen_counter: 0,
+            hold_key: None,
         };
         worker.run(rx);
     });
@@ -178,6 +205,8 @@ impl Worker {
                 for e in events {
                     self.on_event(e);
                 }
+                self.scan_programs();
+                self.reconcile();
                 if last_parsec_check.elapsed() > Duration::from_secs(5) {
                     last_parsec_check = Instant::now();
                     self.parsec_installed = parsec::is_installed();
@@ -208,6 +237,7 @@ impl Worker {
             s.last_outputs = self.watcher.last_outputs.iter().map(|(k, v)| (k.clone(), *v)).collect();
             s.recent_games = self.watcher.recent_games.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
             s.paused = self.paused;
+            s.programs_running = self.running.keys().cloned().collect();
             s.known_devices = self.watcher.known_devices.iter().cloned().collect();
             s.parsec_installed = self.parsec_installed;
             s.last_error = self.last_error.clone();
@@ -217,7 +247,8 @@ impl Worker {
                 profile_key: a.key.clone(),
                 since: a.since.clone(),
                 is_virtual: matches!(a.kind, Kind::Virtual { .. }),
-                is_test: a.for_device.is_none(),
+                is_test: a.for_device.is_none() && a.program.is_none(),
+                program: a.program.clone(),
             });
             s.viewer_open = matches!(
                 self.active.as_ref().map(|a| &a.kind),
@@ -234,8 +265,8 @@ impl Worker {
                 self.cfg = c;
             }
             Command::Test(p) => {
-                if self.active.as_ref().is_some_and(|a| a.for_device.is_some()) {
-                    log(tr!("Test nicht möglich: Gerade ist ein Stream-Profil aktiv.", "Can't test: a stream profile is active right now."));
+                if self.active.as_ref().is_some_and(|a| a.for_device.is_some() || a.program.is_some()) {
+                    log(tr!("Test nicht möglich: Gerade ist ein Profil aktiv.", "Can't test: a profile is active right now."));
                     return true;
                 }
                 self.restore();
@@ -248,8 +279,12 @@ impl Worker {
             }
             Command::Restore => {
                 self.test_until = None;
-                if self.active.is_some() {
+                if let Some(a) = &self.active {
                     log(tr!("Von Hand zurückgesetzt.", "Restored by hand."));
+                    // Stays undone until the stream or program changes.
+                    if a.for_device.is_some() || a.program.is_some() {
+                        self.hold_key = Some(a.key.clone());
+                    }
                 }
                 self.restore();
             }
@@ -293,24 +328,32 @@ impl Worker {
                 if self.test_until.take().is_some() {
                     self.restore();
                 }
+                self.stream = Some((device.clone(), game.clone()));
                 if self.paused {
                     log(tr!("Pausiert, es wird nichts geändert.", "Paused, so nothing changes."));
                     return;
                 }
-                self.evaluate(&device, game.as_ref());
+                if self.cfg.effective(&device, game.as_ref().map(|g| (g.id.as_str(), g.name.as_str()))).is_none() {
+                    log(trf!("Kein eingeschaltetes Profil für „{device}“, es wird nichts geändert.", "No active profile for “{device}”, so nothing changes."));
+                } else if let (ProgramPriority::Program, Some((p, _))) = (self.cfg.program_priority, self.cfg.program_profile(&self.running)) {
+                    log(trf!("„{}“ läuft und hat Vorrang, der Stream ändert nichts.", "“{}” is running and comes first, so the stream changes nothing.", p.device));
+                }
+                self.reconcile();
             }
             SteamEvent::GameChanged(g) => {
                 log(trf!("Spiel erkannt: „{}“ (App {}).", "Game detected: “{}” (app {}).", g.name, g.id));
-                if self.watcher.active && !self.paused && self.test_until.is_none() {
-                    let device = self.watcher.device.clone();
-                    self.evaluate(&device, Some(&g));
+                if let Some((_, game)) = self.stream.as_mut() {
+                    *game = Some(g);
                 }
+                self.reconcile();
             }
             SteamEvent::StreamEnded { reason } => {
                 log(trf!("Stream beendet ({reason}).", "Stream ended ({reason})."));
+                self.stream = None;
                 if self.active.as_ref().is_some_and(|a| a.for_device.is_some()) {
                     self.restore();
                 }
+                self.reconcile();
             }
             SteamEvent::ClientOutput(w, h) => {
                 log(trf!("„{}“ gibt jetzt {w} × {h} aus.", "“{}” now outputs {w} × {h}.", self.watcher.device));
@@ -328,33 +371,91 @@ impl Worker {
         }
     }
 
-    /// Applies the effective profile (game before device) if it differs from the active one.
-    fn evaluate(&mut self, device: &str, game: Option<&GameRef>) {
-        let eff = self.cfg.effective(device, game.map(|g| (g.id.as_str(), g.name.as_str())));
+    /// Notes which watched programs run (only when program profiles exist).
+    fn scan_programs(&mut self) {
+        if !self.cfg.programs.iter().any(|p| p.enabled) {
+            self.running.clear();
+            return;
+        }
+        let Some(now) = crate::programs::running() else { return };
+        let watched: Vec<String> = self.cfg.programs.iter().map(|p| p.device.trim().to_lowercase()).collect();
+        let gone: Vec<String> = self.running.keys().filter(|n| !now.contains(*n)).cloned().collect();
+        self.running.retain(|name, _| now.contains(name) && watched.contains(name));
+        for name in watched {
+            if now.contains(&name) && !self.running.contains_key(&name) {
+                self.seen_counter += 1;
+                self.running.insert(name.clone(), self.seen_counter);
+                log(trf!("Programm gestartet: {name}", "Program started: {name}"));
+            }
+        }
+        for name in gone {
+            log(trf!("Programm beendet: {name}", "Program quit: {name}"));
+        }
+    }
+
+    /// What should apply now: the stream's profile (game before device) or the
+    /// profile of a running program, in the order chosen in the settings.
+    fn wanted(&self) -> Option<Want> {
+        let stream = self.stream.as_ref().and_then(|(device, game)| {
+            self.cfg
+                .effective(device, game.as_ref().map(|g| (g.id.as_str(), g.name.as_str())))
+                .map(|(profile, key)| Want { profile, key, device: Some(device.clone()), program: None })
+        });
+        let program = self
+            .cfg
+            .program_profile(&self.running)
+            .map(|(profile, key)| Want { program: Some(profile.device.trim().to_string()), profile, key, device: None });
+        match self.cfg.program_priority {
+            ProgramPriority::Steam => stream.or(program),
+            ProgramPriority::Program => program.or(stream),
+        }
+    }
+
+    /// Brings the display in line with `wanted()`. Paused: only undoes, never applies.
+    /// A running test is left alone.
+    fn reconcile(&mut self) {
+        if self.test_until.is_some() {
+            return;
+        }
+        let want = self.wanted();
+        if want.as_ref().map(|w| &w.key) != self.hold_key.as_ref() {
+            self.hold_key = None;
+        }
         let current = self.active.as_ref().map(|a| a.key.clone());
-        match eff {
-            Some((p, key)) => {
-                if current.as_deref() == Some(key.as_str()) {
-                    return; // schon angewendet
-                }
-                if self.active.is_some() {
-                    log(tr!("Profil wechselt, die vorherige Änderung wird zurückgenommen.", "Profile changes; undoing the previous change."));
-                    self.restore();
-                }
-                let who = if key.starts_with("game:") { format!("Spielprofil „{}“", p.title()) } else { format!("Profil „{}“", p.title()) };
-                log(trf!("{who} wird angewendet.", "Applying {who}."));
-                self.last_error = None;
-                if let Err(e) = self.apply(&p, key, Some(device.to_string())) {
-                    self.fail(e);
+        if current.is_some() && current.as_ref() == want.as_ref().map(|w| &w.key) {
+            return;
+        }
+        let Some(w) = want.filter(|w| !self.paused && self.hold_key.as_ref() != Some(&w.key)) else {
+            if self.active.is_some() && self.hold_key.is_none() {
+                log(tr!("Kein Profil gilt mehr, die alte Anzeige kommt zurück.", "No profile applies any more; restoring the display."));
+                self.restore();
+            }
+            return;
+        };
+        if self.active.is_some() {
+            log(tr!("Profil wechselt, die vorherige Änderung wird zurückgenommen.", "Profile changes; undoing the previous change."));
+            self.restore();
+        }
+        let who = if let Some(prog) = &w.program {
+            trf!("Programmprofil „{prog}“", "program profile “{prog}”")
+        } else if w.key.starts_with("game:") {
+            trf!("Spielprofil „{}“", "game profile “{}”", w.profile.title())
+        } else {
+            trf!("Profil „{}“", "profile “{}”", w.profile.title())
+        };
+        log(trf!("{who} wird angewendet.", "Applying {who}."));
+        self.last_error = None;
+        let key = w.key.clone();
+        match self.apply(&w.profile, w.key, w.device) {
+            Ok(()) => {
+                if let Some(a) = self.active.as_mut() {
+                    a.program = w.program;
                 }
             }
-            None => {
-                if self.active.as_ref().is_some_and(|a| a.for_device.is_some()) {
-                    log(tr!("Für dieses Spiel oder Gerät gilt kein Profil mehr, also zurück zur alten Anzeige.", "No profile applies to this game or device any more; restoring."));
-                    self.restore();
-                } else {
-                    log(trf!("Kein eingeschaltetes Profil für „{device}“, es wird nichts geändert.", "No active profile for “{device}”, so nothing changes."));
-                }
+            Err(e) => {
+                // Don't retry every second; try again once something else is wanted.
+                self.hold_key = Some(key);
+                self.fail(e);
             }
         }
     }
@@ -503,6 +604,7 @@ impl Worker {
             key: String::new(),
             since: String::new(),
             for_device,
+            program: None,
             summary,
             kind: Kind::Resolution { device: d.device.clone(), monitor_name: d.monitor_name.clone() },
         });
@@ -604,6 +706,7 @@ impl Worker {
             key: String::new(),
             since: String::new(),
             for_device,
+            program: None,
             summary,
             kind: Kind::Virtual { vdd, device: vdev.device.clone(), bounds, host_device, viewer: None },
         });
