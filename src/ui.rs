@@ -117,6 +117,8 @@ pub struct App {
     first_frame: bool,
     start_hidden: bool,
     autostart: bool,
+    /// Version we were updated from (notice after an update; cleared when dismissed)
+    updated_from: Option<String>,
     adding_device: bool,
     /// Put the cursor into the new device field once it opens
     focus_new_name: bool,
@@ -1049,11 +1051,19 @@ fn nav_action(ui: &mut Ui, title: &str) -> Response {
 }
 
 fn nav_simple(ui: &mut Ui, selected: bool, g: Glyph, title: &str) -> Response {
+    nav_simple_badge(ui, selected, g, title, false)
+}
+
+/// Like `nav_simple`, with an optional dot at the right (e.g. update waiting).
+fn nav_simple_badge(ui: &mut Ui, selected: bool, g: Glyph, title: &str, badge: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
     nav_background(ui, &resp, rect, selected);
     let p = ui.painter();
     glyph(p, Pos2::new(rect.left() + 22.0, rect.center().y), g, TEXT3);
     p.text(Pos2::new(rect.left() + 44.0, rect.center().y), Align2::LEFT_CENTER, title, FontId::proportional(14.0), TEXT);
+    if badge {
+        p.circle_filled(Pos2::new(rect.right() - 20.0, rect.center().y), 4.0, GREEN);
+    }
     resp
 }
 
@@ -1143,11 +1153,35 @@ impl App {
         install_fonts(&ctx);
         install_style(&ctx);
         create_tray(&ctx, tx.clone(), updates.clone());
+        // Just updated? Compare with the version that ran last time (empty on a new install).
+        let mut cfg = cfg;
+        let saved_cfg = cfg.clone();
+        let current = updater::current_version().to_string();
+        let updated_from = Some(cfg.last_version.clone()).filter(|prev| !prev.is_empty() && updater::is_newer(&current, prev));
+        cfg.last_version = current.clone();
+        if updated_from.is_some() {
+            crate::logger::log(trf!("Aktualisiert auf Version {}.", "Updated to version {}.", current));
+            if cfg.notify_toast {
+                let text = trf!(
+                    "SteamPlay Screen Changer wurde auf {} aktualisiert.",
+                    "SteamPlay Screen Changer was updated to {}.",
+                    current
+                );
+                std::thread::spawn(move || {
+                    // Give the tray icon a moment; skip if the window is open anyway.
+                    std::thread::sleep(Duration::from_secs(4));
+                    if !winutil::main_visible() {
+                        updater::notify(tr!("Update installiert", "Update installed"), &text);
+                    }
+                });
+            }
+        }
         Self {
             updates,
+            updated_from,
             page_key: (Sel::Welcome, usize::MAX),
             page_since: 0.0,
-            saved_cfg: cfg.clone(),
+            saved_cfg,
             cfg,
             shared,
             tx,
@@ -1641,7 +1675,13 @@ impl App {
         } else {
             (GREEN, tr!("Bereit", "Ready").to_string(), tr!("Wartet auf Steam Remote Play", "Waiting for Steam Remote Play").to_string())
         };
-        egui::Frame::default()
+        // While idle, an available update takes the second line of the card.
+        let update_line = self
+            .updates
+            .available()
+            .filter(|_| self.cfg.notify_in_app && !st.stream_active && st.applied.is_none() && !st.paused)
+            .map(|r| trf!("Update {} verfügbar", "Update {} available", r.version));
+        let card = egui::Frame::default()
             .fill(Color32::from_rgb(31, 31, 34))
             .corner_radius(10)
             .inner_margin(Margin::symmetric(12, 10))
@@ -1653,10 +1693,19 @@ impl App {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(RichText::new(title).family(sb()).size(13.0));
-                        ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(TEXT2)).truncate());
+                        match &update_line {
+                            Some(u) => ui.add(egui::Label::new(RichText::new(u).size(12.0).color(ACCENT_TEXT)).truncate()),
+                            None => ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(TEXT2)).truncate()),
+                        };
                     });
                 });
             });
+        if update_line.is_some() {
+            let card = card.response.interact(Sense::click()).on_hover_text(tr!("Zu den Updates in den Einstellungen", "Go to updates in Settings"));
+            if card.clicked() {
+                self.sel = Sel::Settings;
+            }
+        }
         ui.add_space(8.0);
 
         let bottom_h = 140.0;
@@ -1753,7 +1802,8 @@ impl App {
             if nav_simple(ui, self.sel == Sel::Log, Glyph::Log, tr!("Protokoll", "Log")).clicked() {
                 self.sel = Sel::Log;
             }
-            if nav_simple(ui, self.sel == Sel::Settings, Glyph::Gear, tr!("Einstellungen", "Settings")).clicked() {
+            let update_dot = self.cfg.notify_in_app && self.updates.available().is_some();
+            if nav_simple_badge(ui, self.sel == Sel::Settings, Glyph::Gear, tr!("Einstellungen", "Settings"), update_dot).clicked() {
                 self.sel = Sel::Settings;
             }
             if nav_simple(ui, self.sel == Sel::Help, Glyph::Help, tr!("Hilfe", "Help")).clicked() {
@@ -2294,6 +2344,7 @@ impl App {
         }
         self.home_group(ui);
         self.updates_group(ui, &st);
+        self.notifications_group(ui);
         group(ui, Some(tr!("Vorschau des virtuellen Bildschirms", "Virtual display preview")), |ui| {
             row(ui, true, tr!("Bildrate der Vorschau", "Preview frame rate"), Some(tr!("Nur für das Vorschaufenster: Mehr ist flüssiger, kostet aber Leistung. Auf den Stream hat das keinen Einfluss.", "Preview window only: higher is smoother but costs performance. It doesn't affect the stream.")), |ui| {
                 ui.add(egui::Slider::new(&mut self.cfg.viewer_fps, 5..=60));
@@ -2371,7 +2422,33 @@ impl App {
     fn update_banner(&mut self, ui: &mut Ui, st: &Status) {
         let state = self.updates.state();
         let streaming = st.stream_active || st.applied.is_some();
+        if let (Some(prev), true) = (self.updated_from.clone(), self.cfg.notify_in_app) {
+            let mut close = false;
+            banner(ui, CELL, BORDER, GREEN, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(trf!("Aktualisiert auf Version {}", "Updated to version {}", updater::current_version())).family(sb()));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(trf!("Vorher {}.", "Before: {}.", prev)).size(12.5).color(TEXT2));
+                            if link_button(ui, tr!("Was ist neu?", "What's new?")).clicked() {
+                                updater::open_url(&format!("https://github.com/Sok00/SteamPlay-Screen-Changer/releases/tag/v{}", updater::current_version()));
+                            }
+                        });
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button_ex(ui, "", Some(BtnIcon::Close), Btn::Secondary, true).on_hover_text(tr!("Ausblenden", "Dismiss")).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+            ui.add_space(4.0);
+            if close {
+                self.updated_from = None;
+            }
+        }
         match state {
+            updater::State::Available(_) if !self.cfg.notify_in_app => {}
             updater::State::Available(r) => {
                 banner(ui, CELL, ACCENT, ACCENT, |ui| {
                     ui.vertical(|ui| {
@@ -2429,6 +2506,21 @@ impl App {
         }
     }
 
+    /// Settings: which update notices to show.
+    fn notifications_group(&mut self, ui: &mut Ui) {
+        group(ui, Some(tr!("Benachrichtigungen", "Notifications")), |ui| {
+            row(ui, true, tr!("Windows-Benachrichtigungen", "Windows notifications"), Some(tr!("Bei einer neuen Version und nach einem Update, nur wenn das Fenster zu ist. Windows-Ruhezeiten gelten.", "For a new version and after an update, only while the window is closed. Windows quiet hours apply.")), |ui| {
+                toggle(ui, &mut self.cfg.notify_toast);
+            });
+            row(ui, false, tr!("Punkt am Tray-Symbol", "Dot on the tray icon"), Some(tr!("Grüner Punkt am Symbol im Infobereich, solange ein Update bereitliegt.", "Green dot on the notification area icon while an update is waiting.")), |ui| {
+                toggle(ui, &mut self.cfg.notify_tray_dot);
+            });
+            row(ui, false, tr!("Hinweise im Fenster", "Notices in the window"), Some(tr!("Hinweis oben auf den Seiten, Zeile in der Statuskarte und Punkt bei Einstellungen.", "Notice at the top of the pages, line in the status card and dot at Settings.")), |ui| {
+                toggle(ui, &mut self.cfg.notify_in_app);
+            });
+        });
+    }
+
     /// Settings: update check and automatic install.
     fn updates_group(&mut self, ui: &mut Ui, st: &Status) {
         let portable = updater::install_kind() == InstallKind::Portable;
@@ -2457,7 +2549,14 @@ impl App {
             let title = trf!("Installierte Version {}", "Installed version {}", updater::current_version());
             row(ui, false, &title, (!status.is_empty()).then_some(status.as_str()), |ui| {
                 let busy = matches!(state, updater::State::Checking | updater::State::Downloading(..) | updater::State::Installing(_));
-                if button(ui, tr!("Jetzt suchen", "Check now"), Btn::Secondary, !busy).clicked() {
+                if let updater::State::Available(r) = &state {
+                    let streaming = st.stream_active || st.applied.is_some();
+                    let b = button(ui, tr!("Installieren", "Install"), Btn::Primary, !streaming)
+                        .on_disabled_hover_text(tr!("Geht nach dem Stream.", "Available after the stream."));
+                    if b.clicked() {
+                        self.updates.install(r.clone());
+                    }
+                } else if button(ui, tr!("Jetzt suchen", "Check now"), Btn::Secondary, !busy).clicked() {
                     self.updates.check(true);
                 }
             });

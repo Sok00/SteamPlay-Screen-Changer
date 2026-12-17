@@ -305,6 +305,7 @@ pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 #[link(name = "user32")]
 extern "system" {
     pub fn GetSystemMetrics(nIndex: i32) -> i32;
+    pub fn CreateIcon(hInstance: HINSTANCE, nWidth: i32, nHeight: i32, cPlanes: u8, cBitsPixel: u8, lpbANDbits: *const u8, lpbXORbits: *const u8) -> HICON;
     pub fn FindWindowExW(hWndParent: HWND, hWndChildAfter: HWND, lpszClass: *const u16, lpszWindow: *const u16) -> HWND;
     pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut u32) -> u32;
     pub fn SendMessageTimeoutW(hWnd: HWND, Msg: u32, wParam: usize, lParam: isize, fuFlags: u32, uTimeout: u32, lpdwResult: *mut usize) -> isize;
@@ -416,6 +417,7 @@ extern "system" {
 
 pub const NIM_MODIFY: u32 = 1;
 pub const NIF_INFO: u32 = 0x10;
+pub const NIF_ICON: u32 = 0x02;
 pub const NIIF_INFO: u32 = 1;
 pub const NIIF_RESPECT_QUIET_TIME: u32 = 0x80;
 

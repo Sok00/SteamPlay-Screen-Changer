@@ -231,3 +231,86 @@ pub fn tray_window() -> Option<HWND> {
         after = hwnd;
     }
 }
+
+/// Shows or hides a small green dot on the tray icon (update waiting). Goes through
+/// Shell_NotifyIcon directly, so it also works while the window is hidden.
+pub fn set_tray_badge(on: bool) {
+    use std::sync::OnceLock;
+    // (plain icon, icon with dot), created once; kept for the life of the process.
+    static ICONS: OnceLock<(usize, usize)> = OnceLock::new();
+    let (plain, badge) = *ICONS.get_or_init(|| {
+        let (size, px) = crate::icon::sized(crate::icon::small_icon_size());
+        let with_dot = add_dot(size, &px);
+        (make_icon(size, &px) as usize, make_icon(size, &with_dot) as usize)
+    });
+    let icon = if on { badge } else { plain };
+    let Some(hwnd) = tray_window() else { return };
+    if icon == 0 {
+        return;
+    }
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uFlags = NIF_ICON;
+    nid.hIcon = icon as HICON;
+    // tray-icon registers its icon with an internal id; Windows accepts only the real one.
+    for id in 0..16 {
+        nid.uID = id;
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) } != 0 {
+            return;
+        }
+    }
+}
+
+/// RGBA icon pixels with a green dot (dark rim) in the lower right corner.
+fn add_dot(size: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = rgba.to_vec();
+    let s = size as f32;
+    let r = s * 0.24;
+    let (cx, cy) = (s - r - 0.5, s - r - 0.5);
+    for y in 0..size {
+        for x in 0..size {
+            let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+            let rim = (r + 1.0 - d).clamp(0.0, 1.0); // dark rim, 1 px wider
+            let dot = (r - d).clamp(0.0, 1.0);
+            if rim <= 0.0 {
+                continue;
+            }
+            let i = ((y * size + x) * 4) as usize;
+            let blend = |dst: &mut [u8], c: [u8; 3], a: f32| {
+                for k in 0..3 {
+                    dst[k] = (dst[k] as f32 * (1.0 - a) + c[k] as f32 * a).round() as u8;
+                }
+                dst[3] = (dst[3] as f32 + (255.0 - dst[3] as f32) * a).round() as u8;
+            };
+            blend(&mut out[i..i + 4], [20, 20, 22], rim);
+            blend(&mut out[i..i + 4], [48, 209, 88], dot);
+        }
+    }
+    out
+}
+
+/// HICON from RGBA pixels (32-bit with alpha; the AND mask is unused then).
+fn make_icon(size: u32, rgba: &[u8]) -> HICON {
+    let bgra: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+    let mask = vec![0u8; (size * size / 8) as usize];
+    unsafe { CreateIcon(std::ptr::null_mut(), size as i32, size as i32, 1, 32, mask.as_ptr(), bgra.as_ptr()) }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tray_dot_is_drawn_in_the_corner() {
+        let size = 32u32;
+        let plain = vec![0u8; (size * size * 4) as usize];
+        let out = super::add_dot(size, &plain);
+        let px = |x: u32, y: u32| {
+            let i = ((y * size + x) * 4) as usize;
+            [out[i], out[i + 1], out[i + 2], out[i + 3]]
+        };
+        let c = (size as f32 - size as f32 * 0.24 - 0.5) as u32;
+        let p = px(c, c);
+        assert!(p[1] > 180 && p[0] < 80 && p[3] == 255, "green, opaque in the dot: {p:?}");
+        assert_eq!(px(2, 2), [0, 0, 0, 0], "rest of the icon unchanged");
+    }
+}

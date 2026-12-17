@@ -186,6 +186,14 @@ pub struct Config {
     pub update_auto_install: bool,
     /// Version the user chose to skip
     pub update_skipped: String,
+    /// Windows notifications (new version, after an update)
+    pub notify_toast: bool,
+    /// Green dot on the tray icon while an update is waiting
+    pub notify_tray_dot: bool,
+    /// Notices in the window (banner, status card, dot at Settings)
+    pub notify_in_app: bool,
+    /// Version that ran last time; a lower one means we were just updated
+    pub last_version: String,
 }
 
 /// Fixed resolution the monitor returns to after every stream.
@@ -231,6 +239,10 @@ impl Default for Config {
             update_check: true,
             update_auto_install: true,
             update_skipped: String::new(),
+            notify_toast: true,
+            notify_tray_dot: true,
+            notify_in_app: true,
+            last_version: String::new(),
         }
     }
 }
@@ -308,6 +320,8 @@ impl Config {
             check: self.update_check,
             auto_install: self.update_auto_install,
             skipped: self.update_skipped.clone(),
+            toast: self.notify_toast,
+            tray_dot: self.notify_tray_dot,
         }
     }
 

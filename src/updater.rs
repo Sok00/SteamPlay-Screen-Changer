@@ -89,6 +89,10 @@ pub struct Settings {
     pub check: bool,
     pub auto_install: bool,
     pub skipped: String,
+    /// Windows notification when a new version shows up
+    pub toast: bool,
+    /// Green dot on the tray icon while an update is waiting
+    pub tray_dot: bool,
 }
 
 /// How this copy was installed: decides how an update is applied.
@@ -127,7 +131,17 @@ impl Updater {
     }
 
     pub fn set_settings(&self, s: Settings) {
+        let changed = self.settings.lock().unwrap().tray_dot != s.tray_dot;
         *self.settings.lock().unwrap() = s;
+        if changed {
+            self.refresh_badge();
+        }
+    }
+
+    /// Tray dot on while an update waits (and the user wants the dot).
+    fn refresh_badge(&self) {
+        let on = self.settings.lock().unwrap().tray_dot && matches!(self.state(), State::Available(_));
+        crate::winutil::set_tray_badge(on);
     }
 
     /// Release waiting to be installed (not skipped by the user).
@@ -139,7 +153,12 @@ impl Updater {
     }
 
     fn set(&self, s: State) {
+        let was = matches!(*self.state.lock().unwrap(), State::Available(_));
+        let now = matches!(s, State::Available(_));
         *self.state.lock().unwrap() = s;
+        if was != now {
+            self.refresh_badge();
+        }
         crate::logger::repaint();
     }
 
@@ -185,7 +204,7 @@ impl Updater {
                 }
                 if self.available().as_ref() != Some(&r) {
                     log(trf!("Neue Version {} verfügbar.", "New version {} available.", r.version));
-                    if !crate::winutil::main_visible() {
+                    if self.settings.lock().unwrap().toast && !crate::winutil::main_visible() {
                         notify(
                             tr!("Update verfügbar", "Update available"),
                             &trf!(
