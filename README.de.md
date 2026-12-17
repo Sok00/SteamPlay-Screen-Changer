@@ -5,7 +5,7 @@
 <h1 align="center">SteamPlay Screen Changer</h1>
 
 <p align="center">
-  Stellt deinen PC auf die passende Auflösung um, solange Steam Remote Play auf ein anderes Gerät streamt, und setzt danach alles zurück.
+  Automatische Auflösung für <b>Steam Remote Play</b>: Dein Windows-PC wechselt während des Streams auf die Auflösung deines <b>Steam Deck</b>, Laptops oder Fernsehers und danach zurück. Keine schwarzen Balken, kein Umstellen von Hand.
 </p>
 
 <p align="center">
@@ -136,6 +136,50 @@ cargo run --release --manifest-path tools/icongen/Cargo.toml
 | `installer/` | Inno-Setup-Skript und die Anleitung für das Portable-ZIP |
 | `tools/` | Release-Skript, Lizenz-Sammler, Icon-Generator |
 | `docs/` | Webseite und Screenshots |
+
+## Häufige Fragen
+
+<details>
+<summary><b>Warum zeigt Steam Remote Play auf dem Steam Deck schwarze Balken oder ein unscharfes Bild?</b></summary>
+
+Remote Play streamt den Desktop deines PCs in dessen Auflösung. Ein PC mit 2560 × 1440 (16:9) oder 3440 × 1440 (21:9) passt nicht auf den 1280 × 800 großen Bildschirm (16:10) des Steam Deck. Das Bild wird verkleinert, und schwarze Balken erscheinen. Abhilfe: Der PC läuft während des Streams in der Auflösung des Geräts. SteamPlay Screen Changer stellt das beim Streamstart selbst um und danach wieder zurück.
+</details>
+
+<details>
+<summary><b>Kann Windows die Auflösung automatisch ändern, wenn ein Steam-Remote-Play-Stream startet?</b></summary>
+
+Windows und Steam haben dafür keine Einstellung. SteamPlay Screen Changer ergänzt sie: Es liest die Protokolldateien von Steam, erkennt, zu welchem Gerät gestreamt wird, und wendet etwa zwei Sekunden nach dem Spielstart das passende Profil an.
+</details>
+
+<details>
+<summary><b>Funktioniert es, wenn das Steam Deck am Fernseher hängt?</b></summary>
+
+Ja. Mit „Wie das Gerät“ folgt der PC dem, was das Gerät ausgibt: 1280 × 800 in der Hand, am Fernseher dessen Auflösung, etwa 1920 × 1080. Steckst du das Deck während des Streams an oder ab, zieht die Auflösung nach.
+</details>
+
+<details>
+<summary><b>Kann ich in einer anderen Auflösung streamen, ohne meinen Monitor umzustellen?</b></summary>
+
+Ja, mit dem Modus „Virtueller Bildschirm“. Er fügt einen Bildschirm hinzu, den es nur im Computer gibt (mit dem kostenlosen Treiber Parsec VDD, einem anderen virtuellen Treiber oder einem HDMI-Dummy-Stecker). Spiele öffnen dort und werden gestreamt, dein Monitor bleibt, wie er ist, und ein Vorschaufenster zeigt den Stream.
+</details>
+
+<details>
+<summary><b>Was passiert nach dem Stream mit meiner Auflösung, oder wenn das Programm abstürzt?</b></summary>
+
+Deine normale Auflösung kommt zurück, wenn der Stream endet, beim Beenden und beim nächsten Start nach einem Absturz. Auflösung und Bildrate werden beim ersten Start erkannt und lassen sich in den Einstellungen ändern. Die Änderung wird nie dauerhaft gespeichert, also hilft auch ein Neustart von Windows.
+</details>
+
+<details>
+<summary><b>Verändert es Steam oder Spiele, und braucht es Adminrechte?</b></summary>
+
+Nein. Es liest nur die Protokolldateien von Steam und ändert Windows-Anzeigeeinstellungen. Nichts wird in Steam oder Spiele eingeschleust, zum Ausführen braucht es keine Adminrechte, und es sendet nichts.
+</details>
+
+<details>
+<summary><b>Funktioniert es mit Moonlight, Sunshine oder Parsec-Streaming?</b></summary>
+
+Nein. Es erkennt nur Streams von Steam Remote Play, weil es die Protokolldateien von Steam auswertet.
+</details>
 
 ## Lizenz
 

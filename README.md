@@ -5,7 +5,7 @@
 <h1 align="center">SteamPlay Screen Changer</h1>
 
 <p align="center">
-  Switches your PC to the right resolution while Steam Remote Play streams to another device, and puts everything back when the stream ends.
+  Automatic resolution switching for <b>Steam Remote Play</b>: your Windows PC switches to the resolution of your <b>Steam Deck</b>, laptop or TV while the stream runs, and goes back to normal when it ends. No black bars, no switching by hand.
 </p>
 
 <p align="center">
@@ -136,6 +136,50 @@ cargo run --release --manifest-path tools/icongen/Cargo.toml
 | `installer/` | Inno Setup script and the readme for the portable zip |
 | `tools/` | Release script, license collector, icon generator |
 | `docs/` | Website and screenshots |
+
+## Common questions
+
+<details>
+<summary><b>Why does Steam Remote Play show black bars or a blurry picture on my Steam Deck?</b></summary>
+
+Remote Play streams your PC's desktop at its own resolution. A PC at 2560 × 1440 (16:9) or 3440 × 1440 (21:9) does not fit the Steam Deck's 1280 × 800 (16:10) screen, so the picture is scaled down and black bars appear. The fix is to run the PC at the device's resolution while you stream. SteamPlay Screen Changer does this on its own when the stream starts and switches back when it ends.
+</details>
+
+<details>
+<summary><b>Can Windows change the resolution automatically when a Steam Remote Play stream starts?</b></summary>
+
+Windows and Steam have no setting for this. SteamPlay Screen Changer adds it: it reads Steam's own log files, sees which device the stream goes to and applies the profile for that device, about two seconds after the game starts.
+</details>
+
+<details>
+<summary><b>Does it work when the Steam Deck is docked to a TV?</b></summary>
+
+Yes. With “Match device” the PC follows what the device outputs: 1280 × 800 in your hands, the TV's resolution (for example 1920 × 1080) when docked. If you dock or undock during a stream, the resolution follows.
+</details>
+
+<details>
+<summary><b>Can I stream at a different resolution without changing my monitor?</b></summary>
+
+Yes, with the “Virtual display” mode. It adds a display that exists only inside the PC (with the free Parsec VDD driver, another virtual display driver or an HDMI dummy plug). Games open there and are streamed, your real monitor stays as it is, and a preview window shows the stream.
+</details>
+
+<details>
+<summary><b>What happens to my resolution after the stream, or if the program crashes?</b></summary>
+
+Your normal resolution comes back when the stream ends, when you quit, and on the next start after a crash. The normal resolution and refresh rate are recorded on first start and can be changed in Settings. The change is never saved permanently, so a Windows restart also restores it.
+</details>
+
+<details>
+<summary><b>Does it change Steam or my games, and does it need admin rights?</b></summary>
+
+No. It only reads Steam's log files and changes Windows display settings. Nothing is injected into Steam or games, no admin rights are needed to run it, and nothing is sent anywhere.
+</details>
+
+<details>
+<summary><b>Does it work with Moonlight, Sunshine or Parsec streaming?</b></summary>
+
+No. It detects Steam Remote Play streams only, because it relies on Steam's log files.
+</details>
 
 ## License
 

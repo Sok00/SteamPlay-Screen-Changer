@@ -1,0 +1,18 @@
+# SteamPlay Screen Changer
+
+> Free, open-source Windows tool (GPL-3.0-or-later) that changes the PC's display resolution automatically while Steam Remote Play streams to another device (Steam Deck, laptop, phone or TV), and restores the normal resolution when the stream ends. Status: beta.
+
+- Problem it solves: Remote Play streams the PC desktop at the PC's resolution. A 16:9 or 21:9 PC streaming to a 16:10 Steam Deck (1280 × 800) shows black bars and a scaled picture.
+- Detection: reads Steam's log files (streaming_log.txt, remote_connections.txt); no injection into Steam or games, no admin rights, no telemetry.
+- Modes: "Change resolution" (switches the real monitor) or "Virtual display" (adds a virtual display via Parsec VDD, another virtual display driver or an HDMI dummy plug; the real monitor stays unchanged).
+- Profiles per device and per game; "Match device" follows the device's output size, e.g. a Steam Deck docked to a TV.
+- Restore: after the stream, on quit and after a crash; returns to a fixed normal resolution detected on first start (or, optionally, to the mode set before the stream).
+- Not supported: Moonlight, Sunshine, Parsec streaming (Steam Remote Play only). Windows 10 and 11 only.
+- Interface in English and German.
+
+## Links
+
+- [Website](https://sok00.github.io/SteamPlay-Screen-Changer/)
+- [Download (latest release: installer and portable zip)](https://github.com/Sok00/SteamPlay-Screen-Changer/releases/latest)
+- [README](https://github.com/Sok00/SteamPlay-Screen-Changer/blob/main/README.md)
+- [Source code](https://github.com/Sok00/SteamPlay-Screen-Changer)
