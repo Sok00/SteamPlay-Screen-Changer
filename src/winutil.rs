@@ -191,6 +191,9 @@ pub fn watch_quit_requests(on_quit: impl FnOnce() + Send + 'static) {
     if ev.is_null() {
         return;
     }
+    // A quit request from before this start was meant for an older instance
+    // (installer or portable update); don't act on it.
+    unsafe { ResetEvent(ev) };
     let ev = ev as isize;
     thread::spawn(move || {
         unsafe { WaitForSingleObject(ev as HANDLE, INFINITE) };
@@ -204,19 +207,26 @@ pub fn watch_quit_requests(on_quit: impl FnOnce() + Send + 'static) {
 /// (WM_USER_HIDE_TRAYICON). Without this, the icon would linger after the exit.
 pub fn hide_tray_icon() {
     const WM_USER_HIDE_TRAYICON: u32 = 6006;
+    if let Some(hwnd) = tray_window() {
+        let mut result = 0;
+        unsafe { SendMessageTimeoutW(hwnd, WM_USER_HIDE_TRAYICON, 0, 0, SMTO_ABORTIFHUNG, 2000, &mut result) };
+    }
+}
+
+/// The hidden window that owns our notification-area icon (created by tray-icon).
+pub fn tray_window() -> Option<HWND> {
     let class = wide("tray_icon_app");
     let me = unsafe { GetCurrentProcessId() };
     let mut after: HWND = null_mut();
     loop {
         let hwnd = unsafe { FindWindowExW(null_mut(), after, class.as_ptr(), std::ptr::null()) };
         if hwnd.is_null() {
-            break;
+            return None;
         }
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
         if pid == me {
-            let mut result = 0;
-            unsafe { SendMessageTimeoutW(hwnd, WM_USER_HIDE_TRAYICON, 0, 0, SMTO_ABORTIFHUNG, 2000, &mut result) };
+            return Some(hwnd);
         }
         after = hwnd;
     }

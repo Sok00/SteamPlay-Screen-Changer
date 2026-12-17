@@ -6,6 +6,7 @@ use crate::config::{self, Config, HomeDisplay, Profile, ProfileMode, VirtualSour
 use crate::controller::{Command, Shared, Status, TEST_SECONDS};
 use crate::display::{self, DisplayInfo, Mode};
 use crate::parsec;
+use crate::updater::{self, InstallKind, Updater};
 use crate::winutil::{self, APP_TITLE};
 use eframe::egui::{
     self, Align, Align2, Color32, FontFamily, FontId, Layout, Margin, Pos2, Rect, Response, RichText, Sense, Stroke,
@@ -58,6 +59,23 @@ const HZ_CHOICES: &[u32] = &[30, 60, 90, 120, 144];
 thread_local! {
     // The tray icon belongs to the main thread; keeping it here lets us remove it on quit.
     static TRAY: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+    // Tray menu entry for updates; its text follows the update state.
+    static UPDATE_ITEM: RefCell<Option<MenuItem>> = const { RefCell::new(None) };
+}
+
+/// Sets the tray menu's update entry to match the update state (main thread only).
+fn refresh_update_item(updates: &Updater) {
+    let text = match updates.state() {
+        updater::State::Available(r) => trf!("Update auf Version {} installieren", "Install update to version {}", r.version),
+        updater::State::Downloading(r, p) => trf!("Update auf {} wird geladen ({p} %)", "Downloading update to {} ({p} %)", r.version),
+        updater::State::Installing(_) => tr!("Update wird installiert …", "Installing update …").to_string(),
+        _ => tr!("Nach Updates suchen", "Check for updates").to_string(),
+    };
+    UPDATE_ITEM.with(|i| {
+        if let Some(item) = i.borrow().as_ref() {
+            item.set_text(&text);
+        }
+    });
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -84,6 +102,10 @@ enum Glyph {
 }
 
 pub struct App {
+    updates: Updater,
+    /// Page shown last and when it appeared (for the fade-in on page changes)
+    page_key: (Sel, usize),
+    page_since: f64,
     cfg: Config,
     saved_cfg: Config,
     shared: Shared,
@@ -219,13 +241,21 @@ fn install_style(ctx: &egui::Context) {
         w.corner_radius = 7.into();
         w.fg_stroke = Stroke::new(1.4_f32, TEXT);
     }
+    // Combo boxes and text fields: a visible border on hover, accent while open.
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_gray(96));
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    v.widgets.hovered.expansion = 0.0;
+    v.widgets.active.expansion = 0.0;
+    v.interact_cursor = Some(egui::CursorIcon::PointingHand);
+    style.animation_time = 0.15;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, SEP);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     v.widgets.noninteractive.corner_radius = 7.into();
     ctx.set_style(style);
 }
 
-fn create_tray(ctx: &egui::Context, tx: Sender<Command>) {
+fn create_tray(ctx: &egui::Context, tx: Sender<Command>, updates: Updater) {
     let menu = Menu::new();
     let open = MenuItem::new(tr!("Programmfenster öffnen", "Open window"), true, None);
     let viewer = MenuItem::new(tr!("Vorschau des virtuellen Bildschirms öffnen", "Show virtual display preview"), true, None);
@@ -233,6 +263,7 @@ fn create_tray(ctx: &egui::Context, tx: Sender<Command>) {
     let restore = MenuItem::new(tr!("Ursprüngliche Anzeige jetzt wiederherstellen", "Restore original display now"), true, None);
     let pause = CheckMenuItem::new(tr!("Automatische Umstellung pausieren", "Pause automatic switching"), true, false, None);
     let quit = MenuItem::new(tr!("Beenden (stellt die Anzeige wieder her)", "Quit (restores the display)"), true, None);
+    let update = MenuItem::new(tr!("Nach Updates suchen", "Check for updates"), true, None);
     let _ = menu.append_items(&[
         &open,
         &PredefinedMenuItem::separator(),
@@ -242,6 +273,7 @@ fn create_tray(ctx: &egui::Context, tx: Sender<Command>) {
         &PredefinedMenuItem::separator(),
         &pause,
         &PredefinedMenuItem::separator(),
+        &update,
         &quit,
     ]);
     let ids = (
@@ -251,7 +283,9 @@ fn create_tray(ctx: &egui::Context, tx: Sender<Command>) {
         restore.id().clone(),
         pause.id().clone(),
         quit.id().clone(),
+        update.id().clone(),
     );
+    UPDATE_ITEM.with(|i| *i.borrow_mut() = Some(update));
 
     let (size, px) = crate::icon::sized(crate::icon::small_icon_size());
     let icon = tray_icon::Icon::from_rgba(px, size, size).ok();
@@ -268,7 +302,10 @@ fn create_tray(ctx: &egui::Context, tx: Sender<Command>) {
     }
 
     let c1 = ctx.clone();
+    let updates_tray = updates.clone();
     TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+        // Runs before the menu opens: bring the update entry up to date.
+        refresh_update_item(&updates_tray);
         if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
             winutil::show_main();
             c1.request_repaint();
@@ -277,7 +314,7 @@ fn create_tray(ctx: &egui::Context, tx: Sender<Command>) {
     let c2 = ctx.clone();
     let paused = AtomicBool::new(false);
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-        let (open_id, viewer_id, pull_id, restore_id, pause_id, quit_id) = &ids;
+        let (open_id, viewer_id, pull_id, restore_id, pause_id, quit_id, update_id) = &ids;
         if e.id == *open_id {
             winutil::show_main();
             c2.request_repaint();
@@ -293,6 +330,15 @@ fn create_tray(ctx: &egui::Context, tx: Sender<Command>) {
             let _ = tx.send(Command::Pause(now));
         } else if e.id == *quit_id {
             exit_app(&tx);
+        } else if e.id == *update_id {
+            match updates.available() {
+                Some(r) => updates.install(r),
+                None => {
+                    updates.check(true);
+                    winutil::show_main();
+                    c2.request_repaint();
+                }
+            }
         }
     }));
 }
@@ -304,6 +350,142 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
+/// Linear blend that also blends alpha (for transparent hover fills).
+fn lerp_rgba(a: Color32, b: Color32, t: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
+}
+
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+/// Hover (0..1) and press (0..1) amounts of a widget, animated.
+fn interact_anim(ui: &Ui, resp: &Response, enabled: bool) -> (f32, f32) {
+    let ctx = ui.ctx();
+    let h = ctx.animate_bool_with_time(resp.id.with("hover"), enabled && resp.hovered(), 0.12);
+    let d = ctx.animate_bool_with_time(resp.id.with("press"), enabled && resp.is_pointer_button_down_on(), 0.07);
+    (h, d)
+}
+
+/// Light wave that spreads from the click point and fades out.
+fn click_ripple(ui: &Ui, resp: &Response, clip: Rect, radius: f32) {
+    let key = resp.id.with("ripple");
+    let now = ui.input(|i| i.time);
+    if resp.clicked() {
+        let pos = resp.interact_pointer_pos().unwrap_or(clip.center());
+        ui.data_mut(|d| d.insert_temp(key, (now, pos)));
+    }
+    let Some((t0, pos)) = ui.data(|d| d.get_temp::<(f64, Pos2)>(key)) else { return };
+    const DUR: f64 = 0.45;
+    let age = now - t0;
+    if age > DUR {
+        ui.data_mut(|d| d.remove::<(f64, Pos2)>(key));
+        return;
+    }
+    let k = (age / DUR) as f32;
+    let far = [clip.left_top(), clip.right_top(), clip.left_bottom(), clip.right_bottom()]
+        .iter()
+        .map(|c| c.distance(pos))
+        .fold(0.0, f32::max);
+    let alpha = ((1.0 - k) * 60.0) as u8;
+    // Clip to the button; for rounded buttons stay inside the straight part.
+    let inner = clip.shrink2(Vec2::new(0.0, (radius * 0.3).min(clip.height() / 2.0)));
+    let p = ui.painter().with_clip_rect(inner.union(clip.shrink2(Vec2::new(radius * 0.3, 0.0))));
+    p.circle_filled(pos, far * ease_out(k), Color32::from_white_alpha(alpha));
+    ui.ctx().request_repaint();
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Btn {
+    Primary,
+    Secondary,
+    Danger,
+    Link,
+    DangerLink,
+    Chip(bool),
+}
+
+#[derive(Clone, Copy)]
+enum BtnIcon {
+    Close,
+}
+
+/// Button with hover fade, press effect and click ripple; all buttons in the app use it.
+fn button(ui: &mut Ui, text: &str, kind: Btn, enabled: bool) -> Response {
+    button_ex(ui, text, None, kind, enabled)
+}
+
+fn button_ex(ui: &mut Ui, text: &str, icon: Option<BtnIcon>, kind: Btn, enabled: bool) -> Response {
+    let enabled = enabled && ui.is_enabled();
+    let clear = Color32::TRANSPARENT;
+    // (fill, hover fill, pressed fill, text, border, radius, min height)
+    let (fill, hover, press, fg, border, radius, min_h) = match kind {
+        Btn::Primary => (BUTTON, Color32::from_rgb(30, 136, 255), Color32::from_rgb(0, 92, 196), Color32::WHITE, None, 8.0, 36.0),
+        Btn::Secondary => (ELEV, OFF, Color32::from_rgb(76, 76, 80), TEXT, None, 8.0, 32.0),
+        Btn::Danger => (ELEV, Color32::from_rgb(74, 38, 38), Color32::from_rgb(96, 44, 44), RED, None, 8.0, 32.0),
+        Btn::Link => (clear, Color32::from_rgba_premultiplied(8, 26, 48, 48), Color32::from_rgba_premultiplied(12, 40, 72, 72), ACCENT_TEXT, None, 7.0, 28.0),
+        Btn::DangerLink => (clear, Color32::from_rgba_premultiplied(50, 20, 18, 48), Color32::from_rgba_premultiplied(72, 28, 26, 72), RED, None, 7.0, 28.0),
+        Btn::Chip(true) => (ACCENT, Color32::from_rgb(40, 150, 255), Color32::from_rgb(0, 104, 214), Color32::WHITE, Some(ACCENT), 15.0, 30.0),
+        Btn::Chip(false) => (clear, HOVER, ELEV, TEXT, Some(BORDER), 15.0, 30.0),
+    };
+    let font = match kind {
+        Btn::Primary => FontId::new(14.0, sb()),
+        Btn::Chip(_) => FontId::proportional(13.0),
+        _ => FontId::proportional(14.0),
+    };
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
+    let pad = match kind {
+        Btn::Link | Btn::DangerLink => Vec2::new(8.0, 4.0),
+        _ => Vec2::new(14.0, 6.0),
+    };
+    let size = match icon {
+        Some(_) => Vec2::splat(32.0),
+        None => Vec2::new(galley.size().x + pad.x * 2.0, (galley.size().y + pad.y * 2.0).max(min_h)),
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    if ui.is_rect_visible(rect) {
+        let (h, d) = interact_anim(ui, &resp, enabled);
+        let body = rect.shrink(d * 1.2);
+        let mut bg = lerp_rgba(fill, hover, h);
+        bg = lerp_rgba(bg, press, d);
+        let stroke = match border {
+            Some(c) => Stroke::new(1.0_f32, lerp_color(c, if matches!(kind, Btn::Chip(false)) { Color32::from_gray(110) } else { c }, h)),
+            None => Stroke::NONE,
+        };
+        let alpha = if enabled { 1.0 } else { 0.4 };
+        ui.painter().rect(body, radius, bg.gamma_multiply(alpha), stroke, StrokeKind::Inside);
+        if enabled {
+            click_ripple(ui, &resp, body, radius);
+        }
+        let color = fg.gamma_multiply(alpha);
+        match icon {
+            Some(BtnIcon::Close) => {
+                let c = body.center();
+                let s = 5.0;
+                let st = Stroke::new(1.6_f32, color);
+                ui.painter().line_segment([c + Vec2::new(-s, -s), c + Vec2::new(s, s)], st);
+                ui.painter().line_segment([c + Vec2::new(-s, s), c + Vec2::new(s, -s)], st);
+            }
+            None => {
+                let pos = body.center() - galley.size() / 2.0;
+                if matches!(kind, Btn::Link | Btn::DangerLink) && h > 0.01 {
+                    let y = pos.y + galley.size().y - 1.0;
+                    let w = galley.size().x * ease_out(h);
+                    ui.painter().line_segment([Pos2::new(pos.x, y), Pos2::new(pos.x + w, y)], Stroke::new(1.0_f32, color.gamma_multiply(0.7)));
+                }
+                ui.painter().galley_with_override_text_color(pos, galley, color);
+            }
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(rect.expand(2.0), radius + 2.0, Stroke::new(2.0_f32, ACCENT_TEXT), StrokeKind::Outside);
+        }
+    }
+    let label = text.to_string();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label.clone()));
+    resp
+}
+
 /// Toggle switch (44 × 26) like in system settings.
 fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(44.0, 26.0), Sense::click());
@@ -312,10 +494,17 @@ fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
         resp.mark_changed();
     }
     let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+    let (h, d) = interact_anim(ui, &resp, true);
     let p = ui.painter();
-    p.rect_filled(rect, 13.0, lerp_color(OFF, GREEN, t));
-    let x = egui::lerp(rect.left() + 13.0..=rect.right() - 13.0, t);
-    p.circle_filled(Pos2::new(x, rect.center().y), 10.0, Color32::WHITE);
+    let track_off = lerp_color(OFF, Color32::from_rgb(76, 76, 80), h);
+    let track_on = lerp_color(GREEN, Color32::from_rgb(70, 222, 110), h);
+    p.rect_filled(rect, 13.0, lerp_color(track_off, track_on, t));
+    // The knob stretches a little while pressed and grows slightly on hover.
+    let stretch = 5.0 * d;
+    let x = egui::lerp(rect.left() + 13.0 + stretch / 2.0..=rect.right() - 13.0 - stretch / 2.0, t);
+    let knob = Rect::from_center_size(Pos2::new(x, rect.center().y), Vec2::new(20.0 + h * 1.0 + stretch, 20.0 + h * 1.0));
+    p.rect_filled(knob.translate(Vec2::new(0.0, 0.6)), 11.0, Color32::from_black_alpha(50));
+    p.rect_filled(knob, 11.0, Color32::WHITE);
     if resp.has_focus() {
         p.rect_stroke(rect.expand(2.0), 15.0, Stroke::new(2.0_f32, ACCENT_TEXT), StrokeKind::Outside);
     }
@@ -325,16 +514,11 @@ fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
 }
 
 fn primary_button(ui: &mut Ui, text: &str) -> Response {
-    ui.add(
-        egui::Button::new(RichText::new(text).family(sb()).color(Color32::WHITE))
-            .fill(BUTTON)
-            .corner_radius(8)
-            .min_size(Vec2::new(0.0, 36.0)),
-    )
+    button(ui, text, Btn::Primary, true)
 }
 
 fn secondary_button(ui: &mut Ui, text: &str) -> Response {
-    ui.add(egui::Button::new(text).fill(ELEV).corner_radius(8).min_size(Vec2::new(0.0, 32.0)))
+    button(ui, text, Btn::Secondary, true)
 }
 
 /// Explanations for the (i) icons, looked up by the row or group title (either language).
@@ -552,15 +736,7 @@ fn row_block(ui: &mut Ui, first: bool, add: impl FnOnce(&mut Ui)) {
 }
 
 fn chip(ui: &mut Ui, selected: bool, text: &str) -> Response {
-    let fill = if selected { ACCENT } else { Color32::TRANSPARENT };
-    let stroke = Stroke::new(1.0_f32, if selected { ACCENT } else { BORDER });
-    ui.add(
-        egui::Button::new(RichText::new(text).size(13.0).color(if selected { Color32::WHITE } else { TEXT }))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(16)
-            .min_size(Vec2::new(0.0, 30.0)),
-    )
+    button(ui, text, Btn::Chip(selected), true)
 }
 
 /// Icons as simple line drawings.
@@ -615,12 +791,8 @@ fn glyph(p: &egui::Painter, c: Pos2, g: Glyph, color: Color32) {
 #[allow(clippy::too_many_arguments)]
 fn nav_item(ui: &mut Ui, selected: bool, g: Glyph, tile: Color32, title: &str, sub: &str, sub_color: Color32, live: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::click());
+    nav_background(ui, &resp, rect, selected);
     let p = ui.painter();
-    if selected {
-        p.rect_filled(rect, 8.0, ELEV);
-    } else if resp.hovered() {
-        p.rect_filled(rect, 8.0, HOVER);
-    }
     let tile_rect = Rect::from_center_size(Pos2::new(rect.left() + 26.0, rect.center().y), Vec2::splat(32.0));
     p.rect_filled(tile_rect, 8.0, tile);
     glyph(p, tile_rect.center(), g, Color32::WHITE);
@@ -639,21 +811,58 @@ fn nav_item(ui: &mut Ui, selected: bool, g: Glyph, tile: Color32, title: &str, s
     resp
 }
 
+/// Status dot: colour changes fade over, and while something is applied (stream or
+/// test) a ring pulses out of it.
+fn status_dot(ui: &Ui, c: Pos2, color: Color32, pulsing: bool) {
+    let id = egui::Id::new("status-dot");
+    let now = ui.input(|i| i.time);
+    // (from, to, start time) of the current colour fade
+    let (from, to, t0) = ui.data(|d| d.get_temp::<(Color32, Color32, f64)>(id)).unwrap_or((color, color, now));
+    let (from, to, t0) = if to != color { (lerp_color(from, to, ((now - t0) / 0.3) as f32), color, now) } else { (from, to, t0) };
+    ui.data_mut(|d| d.insert_temp(id, (from, to, t0)));
+    let k = ((now - t0) / 0.3) as f32;
+    let col = lerp_color(from, to, ease_out(k));
+    if k < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    if pulsing && winutil::main_visible() {
+        let phase = ((now % 1.6) / 1.6) as f32;
+        let ring = 4.0 + 7.0 * ease_out(phase);
+        ui.painter().circle_stroke(c, ring, Stroke::new(1.5_f32, col.gamma_multiply(0.6 * (1.0 - phase))));
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
+    ui.painter().circle_filled(c, 4.0, col);
+}
+
+/// Sidebar entry background: fades in on hover, darkens while pressed, and the
+/// selected entry gets an accent bar that grows in.
+fn nav_background(ui: &Ui, resp: &Response, rect: Rect, selected: bool) {
+    let (h, d) = interact_anim(ui, resp, true);
+    let s = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, 0.18);
+    let mut bg = lerp_rgba(Color32::TRANSPARENT, HOVER, h);
+    bg = lerp_rgba(bg, ELEV, s);
+    bg = lerp_rgba(bg, Color32::from_rgb(52, 52, 56), d);
+    let body = rect.shrink(d * 1.0);
+    ui.painter().rect_filled(body, 8.0, bg);
+    if s > 0.01 {
+        let hgt = (rect.height() - 20.0) * ease_out(s);
+        let bar = Rect::from_center_size(Pos2::new(rect.left() + 2.0, rect.center().y), Vec2::new(3.0, hgt));
+        ui.painter().rect_filled(bar, 1.5, ACCENT);
+    }
+    click_ripple(ui, resp, body, 8.0);
+}
+
 fn nav_simple(ui: &mut Ui, selected: bool, g: Glyph, title: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+    nav_background(ui, &resp, rect, selected);
     let p = ui.painter();
-    if selected {
-        p.rect_filled(rect, 8.0, ELEV);
-    } else if resp.hovered() {
-        p.rect_filled(rect, 8.0, HOVER);
-    }
     glyph(p, Pos2::new(rect.left() + 22.0, rect.center().y), g, TEXT3);
     p.text(Pos2::new(rect.left() + 44.0, rect.center().y), Align2::LEFT_CENTER, title, FontId::proportional(14.0), TEXT);
     resp
 }
 
 fn link_button(ui: &mut Ui, text: &str) -> Response {
-    ui.add(egui::Button::new(RichText::new(text).color(ACCENT_TEXT)).frame(false))
+    button(ui, text, Btn::Link, true)
 }
 
 /// Mode control "Change resolution | Virtual display".
@@ -673,8 +882,9 @@ fn segmented(ui: &mut Ui, mode: &mut ProfileMode) {
         if resp.clicked() {
             *mode = *m;
         }
-        if resp.hovered() && *mode != *m {
-            ui.painter().rect_filled(r, 8.0, HOVER);
+        let (h, d) = interact_anim(ui, &resp, *mode != *m);
+        if h > 0.0 {
+            ui.painter().rect_filled(r.shrink(d), 8.0, lerp_rgba(Color32::TRANSPARENT, HOVER, h));
         }
     }
     let ind = Rect::from_min_size(rect.min + Vec2::new(3.0 + t * half, 3.0), Vec2::new(half, 34.0));
@@ -730,14 +940,17 @@ fn modes_for(cache: &mut HashMap<String, Vec<Mode>>, device: &str) -> Vec<Mode> 
 // --- App ------------------------------------------------------------------------
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, cfg: Config, shared: Shared, tx: Sender<Command>, start_hidden: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, cfg: Config, shared: Shared, tx: Sender<Command>, updates: Updater, start_hidden: bool) -> Self {
         let ctx = cc.egui_ctx.clone();
         let rp = ctx.clone();
         crate::logger::set_repaint(Box::new(move || rp.request_repaint()));
         install_fonts(&ctx);
         install_style(&ctx);
-        create_tray(&ctx, tx.clone());
+        create_tray(&ctx, tx.clone(), updates.clone());
         Self {
+            updates,
+            page_key: (Sel::Welcome, usize::MAX),
+            page_since: 0.0,
             saved_cfg: cfg.clone(),
             cfg,
             shared,
@@ -1176,6 +1389,7 @@ impl App {
                 crate::logger::log(trf!("Einstellungen konnten nicht gespeichert werden: {e}", "Couldn't save settings: {e}"));
             }
             let _ = self.tx.send(Command::Config(self.cfg.clone()));
+            self.updates.set_settings(self.cfg.update_settings());
             self.saved_cfg = self.cfg.clone();
         }
         match self.sel {
@@ -1205,7 +1419,7 @@ impl App {
         } else if st.steam_dir.is_none() {
             (RED, tr!("Steam nicht gefunden", "Steam not found").to_string(), tr!("Steam installieren und starten", "Install and start Steam").to_string())
         } else {
-            (Color32::from_gray(142), tr!("Bereit", "Ready").to_string(), tr!("Wartet auf Steam Remote Play", "Waiting for Steam Remote Play").to_string())
+            (GREEN, tr!("Bereit", "Ready").to_string(), tr!("Wartet auf Steam Remote Play", "Waiting for Steam Remote Play").to_string())
         };
         egui::Frame::default()
             .fill(Color32::from_rgb(31, 31, 34))
@@ -1215,7 +1429,7 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 4.0, dot);
+                    status_dot(ui, r.center(), dot, st.applied.is_some());
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(RichText::new(title).family(sb()).size(13.0));
@@ -1255,13 +1469,13 @@ impl App {
                         let name = self.new_name.trim().to_string();
                         let ok = !name.is_empty() && name != FALLBACK && !self.cfg.has_device(&name);
                         let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if ui.add_enabled(ok, egui::Button::new("OK")).clicked() || (enter && ok) {
+                        if button(ui, "OK", Btn::Secondary, ok).clicked() || (enter && ok) {
                             self.cfg.profiles.push(Profile::new(&name));
                             self.sel = Sel::Device(self.cfg.profiles.len() - 1);
                             self.new_name.clear();
                             self.adding_device = false;
                         }
-                        if ui.button("✕").on_hover_text(tr!("Abbrechen", "Cancel")).clicked() {
+                        if button_ex(ui, "", Some(BtnIcon::Close), Btn::Secondary, true).on_hover_text(tr!("Abbrechen", "Cancel")).clicked() {
                             self.adding_device = false;
                         }
                     });
@@ -1484,7 +1698,7 @@ impl App {
         }
         if !p.is_fallback() {
             ui.add_space(24.0);
-            let r = ui.add(egui::Button::new(RichText::new(tr!("Profil entfernen", "Remove profile")).color(RED)).frame(false));
+            let r = button(ui, tr!("Profil entfernen", "Remove profile"), Btn::DangerLink, true);
             if r.clicked() {
                 if is_game {
                     self.cfg.games.remove(idx);
@@ -1718,7 +1932,7 @@ impl App {
             if p.virt_source == VirtualSource::Parsec && st.parsec_installed {
                 row(ui, false, tr!("Auflösung fehlt im Treiber?", "Resolution missing in driver?"), Some(tr!("Trägt sie in den Treiber ein (fragt nach Administratorrechten).", "Adds it to the driver (asks for admin rights).")), |ui| {
                     let can = st.applied.is_none();
-                    if ui.add_enabled(can, egui::Button::new(tr!("Im Treiber eintragen", "Add to driver")).fill(ELEV).corner_radius(7)).clicked() {
+                    if button(ui, tr!("Im Treiber eintragen", "Add to driver"), Btn::Secondary, can).clicked() {
                         self.info = Some(match parsec::register_custom_resolution(p.virt_width, p.virt_height, p.virt_hz) {
                             Ok(m) => (m, true),
                             Err(e) => (e, false),
@@ -1797,7 +2011,7 @@ impl App {
                     ui.add(egui::TextEdit::singleline(&mut self.manual_game).hint_text(tr!("Name der Anwendung", "App name")).desired_width(320.0));
                     let name = self.manual_game.trim().to_string();
                     let ok = !name.is_empty() && !self.cfg.has_game("", &name);
-                    if ui.add_enabled(ok, egui::Button::new(tr!("Hinzufügen", "Add")).fill(ELEV).corner_radius(8)).clicked() {
+                    if button(ui, tr!("Hinzufügen", "Add"), Btn::Secondary, ok).clicked() {
                         add = Some((String::new(), name));
                         self.manual_game.clear();
                     }
@@ -1838,6 +2052,7 @@ impl App {
             }
         }
         self.home_group(ui);
+        self.updates_group(ui, &st);
         group(ui, Some(tr!("Vorschau des virtuellen Bildschirms", "Virtual display preview")), |ui| {
             row(ui, true, tr!("Bildrate der Vorschau", "Preview frame rate"), Some(tr!("Nur für das Vorschaufenster: Mehr ist flüssiger, kostet aber Leistung. Auf den Stream hat das keinen Einfluss.", "Preview window only: higher is smoother but costs performance. It doesn't affect the stream.")), |ui| {
                 ui.add(egui::Slider::new(&mut self.cfg.viewer_fps, 5..=60));
@@ -1882,7 +2097,7 @@ impl App {
                 }
             });
             row(ui, false, tr!("Programm beenden", "Quit app"), Some(tr!("Stellt die alte Anzeige wieder her und beendet das Programm samt Tray-Symbol", "Restores the original display, then closes the app and its tray icon")), |ui| {
-                if ui.add(egui::Button::new(RichText::new(tr!("Beenden", "Quit")).color(RED)).fill(ELEV).corner_radius(8)).clicked() {
+                if button(ui, tr!("Beenden", "Quit"), Btn::Danger, true).clicked() {
                     exit_app(&self.tx);
                 }
             });
@@ -1910,6 +2125,98 @@ impl App {
     }
 
     // ------------------------------------------------------------- help
+
+    /// Notice at the top of every page while a new version is available or being installed.
+    fn update_banner(&mut self, ui: &mut Ui, st: &Status) {
+        let state = self.updates.state();
+        let streaming = st.stream_active || st.applied.is_some();
+        match state {
+            updater::State::Available(r) => {
+                banner(ui, CELL, ACCENT, ACCENT, |ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(trf!("Version {} ist verfügbar", "Version {} is available", r.version)).family(sb()));
+                        ui.label(RichText::new(trf!("Du hast {}.", "You have {}.", updater::current_version())).size(12.5).color(TEXT2));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let b = button(ui, tr!("Herunterladen und installieren", "Download and install"), Btn::Primary, !streaming);
+                            let b = b.on_disabled_hover_text(tr!("Geht nach dem Stream.", "Available after the stream."));
+                            if b.clicked() {
+                                self.updates.install(r.clone());
+                            }
+                            if link_button(ui, tr!("Was ist neu?", "What's new?")).clicked() {
+                                updater::open_url(&r.page_url);
+                            }
+                            if link_button(ui, tr!("Selbst herunterladen", "Download it yourself"))
+                                .on_hover_text(tr!("Öffnet die Download-Seite im Browser", "Opens the download page in your browser"))
+                                .clicked()
+                            {
+                                updater::open_url(updater::RELEASES_URL);
+                            }
+                            if link_button(ui, tr!("Diese Version überspringen", "Skip this version")).clicked() {
+                                self.cfg.update_skipped = r.version.clone();
+                                self.updates.skip();
+                            }
+                        });
+                    });
+                });
+                ui.add_space(4.0);
+            }
+            updater::State::Downloading(r, p) => {
+                banner(ui, CELL, BORDER, ACCENT, |ui| {
+                    ui.label(trf!("Update auf {} wird geladen: {p} %", "Downloading update to {}: {p} %", r.version));
+                });
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+                ui.add_space(4.0);
+            }
+            updater::State::Installing(r) => {
+                banner(ui, CELL, BORDER, GREEN, |ui| {
+                    ui.label(trf!(
+                        "Update auf {} wird installiert. Das Programm schließt sich, stellt die Anzeige wieder her und startet danach neu.",
+                        "Installing the update to {}. The app closes, restores the display and starts again afterwards.",
+                        r.version
+                    ));
+                });
+                ui.add_space(4.0);
+            }
+            _ => {}
+        }
+    }
+
+    /// Settings: update check and automatic install.
+    fn updates_group(&mut self, ui: &mut Ui, st: &Status) {
+        let portable = updater::install_kind() == InstallKind::Portable;
+        let state = self.updates.state();
+        group(ui, Some("Updates"), |ui| {
+            row(ui, true, tr!("Automatisch nach Updates suchen", "Check for updates automatically"), Some(tr!("Einmal am Tag bei GitHub nachsehen. Abgefragt wird nur die neueste Version, das Programm sendet keine Daten über dich.", "Looks on GitHub once a day. Only the latest version is requested; the app sends no data about you.")), |ui| {
+                toggle(ui, &mut self.cfg.update_check);
+            });
+            let hint = if portable {
+                tr!("Ohne Nachfrage, aber nie während eines Streams. Die Portable-Version ersetzt ihre Programmdatei im Ordner und startet neu.", "Without asking, but never during a stream. The portable version replaces its program file in its folder and restarts.")
+            } else {
+                tr!("Ohne Nachfrage, aber nie während eines Streams. Bei einer Installation für alle Benutzer fragt Windows nach Adminrechten.", "Without asking, but never during a stream. For an all-users installation Windows asks for admin rights.")
+            };
+            row(ui, false, tr!("Updates automatisch installieren", "Install updates automatically"), Some(hint), |ui| {
+                ui.add_enabled_ui(self.cfg.update_check, |ui| toggle(ui, &mut self.cfg.update_auto_install));
+            });
+            let status = match &state {
+                updater::State::Checking => tr!("Suche …", "Checking …").to_string(),
+                updater::State::UpToDate => tr!("Das ist die neueste Version.", "This is the latest version.").to_string(),
+                updater::State::Available(r) => trf!("Version {} ist verfügbar.", "Version {} is available.", r.version),
+                updater::State::Downloading(r, p) => trf!("Lade {}: {p} %", "Downloading {}: {p} %", r.version),
+                updater::State::Installing(r) => trf!("Installiere {} …", "Installing {} …", r.version),
+                updater::State::Failed(e) => trf!("Fehler: {e}", "Error: {e}"),
+                updater::State::Idle => String::new(),
+            };
+            let title = trf!("Installierte Version {}", "Installed version {}", updater::current_version());
+            row(ui, false, &title, (!status.is_empty()).then_some(status.as_str()), |ui| {
+                let busy = matches!(state, updater::State::Checking | updater::State::Downloading(..) | updater::State::Installing(_));
+                if button(ui, tr!("Jetzt suchen", "Check now"), Btn::Secondary, !busy).clicked() {
+                    self.updates.check(true);
+                }
+            });
+        });
+        let _ = st;
+    }
 
     /// Settings: which resolution the monitor returns to after a stream.
     fn home_group(&mut self, ui: &mut Ui) {
@@ -2201,10 +2508,23 @@ impl eframe::App for App {
         if !self.cfg.onboarded && self.sel != Sel::Guide {
             self.sel = Sel::Welcome;
         }
+        // Fade and slide in the content when the page (or assistant step) changes.
+        let now = ctx.input(|i| i.time);
+        let key = (self.sel, self.guide.step);
+        if key != self.page_key {
+            self.page_key = key;
+            self.page_since = now;
+        }
+        let page_t = ease_out(((now - self.page_since) / 0.22) as f32);
+        if page_t < 1.0 {
+            ctx.request_repaint();
+        }
         let full_page = matches!(self.sel, Sel::Welcome | Sel::Guide);
         if full_page {
             egui::CentralPanel::default().frame(egui::Frame::default().fill(BG)).show(ctx, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.multiply_opacity(page_t);
+                    ui.add_space((1.0 - page_t) * 10.0);
                     let w = ui.available_width().min(720.0);
                     let side = ((ui.available_width() - w) / 2.0).max(0.0);
                     ui.horizontal(|ui| {
@@ -2238,6 +2558,9 @@ impl eframe::App for App {
                 egui::Frame::default().inner_margin(Margin { left: 40, right: 40, top: 28, bottom: 40 }).show(ui, |ui| {
                     ui.set_max_width(ui.available_width().min(900.0));
                     ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.multiply_opacity(page_t);
+                    ui.add_space((1.0 - page_t) * 10.0);
+                    self.update_banner(ui, &st);
                     match self.sel {
                         Sel::Device(i) => self.profile_view(ui, &st, false, i),
                         Sel::Game(i) => self.profile_view(ui, &st, true, i),

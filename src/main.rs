@@ -27,6 +27,7 @@ mod logger;
 mod parsec;
 mod steam;
 mod ui;
+mod updater;
 mod viewer;
 mod winutil;
 
@@ -44,6 +45,12 @@ fn main() -> eframe::Result<()> {
         let gone = winutil::quit_running_instance(25_000);
         std::process::exit(if gone { 0 } else { 1 });
     }
+
+    // Started by a portable update: ask the old instance to restore and quit first.
+    if std::env::args().any(|a| a == "--after-update") {
+        winutil::quit_running_instance(25_000);
+    }
+    std::thread::spawn(updater::cleanup_after_update);
 
     // Single instance: a second launch brings the existing window to the front.
     // Screenshot mode (SPSC_PAGE) may run next to an installed instance.
@@ -72,6 +79,7 @@ fn main() -> eframe::Result<()> {
 
     let shared = Arc::new(Mutex::new(controller::Status::default()));
     let tx = controller::spawn(cfg.clone(), shared.clone());
+    let updates = updater::Updater::new(cfg.update_settings(), shared.clone());
     let tx_quit = tx.clone();
     winutil::watch_quit_requests(move || ui::exit_app(&tx_quit));
 
@@ -90,7 +98,7 @@ fn main() -> eframe::Result<()> {
     let result = eframe::run_native(
         winutil::APP_TITLE,
         options,
-        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, cfg, shared, tx_ui, start_hidden)))),
+        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, cfg, shared, tx_ui, updates, start_hidden)))),
     );
     // If the UI ends unexpectedly, still restore cleanly.
     ui::exit_app(&tx);

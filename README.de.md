@@ -58,6 +58,7 @@ Außerdem:
 - **Sicher zurück**: Die alte Anzeige kommt zurück, wenn der Stream endet, wenn du das Programm beendest und beim nächsten Start nach einem Absturz. Im Modus „Auflösung ändern“ wird nichts dauerhaft gespeichert, also hilft notfalls auch ein Neustart von Windows.
 - **Feste normale Auflösung**: Beim ersten Start merkt sich das Programm deine normale Auflösung und Bildrate. Nach jedem Stream kehrt der Monitor genau dahin zurück, auch wenn sich die Auflösung während des Streams geändert hat, etwa weil du den Bildschirm eingeschaltet hast. Ändern kannst du das unter Einstellungen. Mit „Automatisch“ kommt stattdessen die Auflösung zurück, die vor dem Stream eingestellt war.
 - **Testen**: Ein Profil lässt sich 20 Sekunden lang ausprobieren. Danach stellt das Programm selbst zurück.
+- **Updates**: Das Programm sieht einmal am Tag bei GitHub nach neuen Versionen, sagt dir Bescheid und installiert sie auf Wunsch mit einem Klick (oder von selbst, wenn du das einschaltest). Während eines Streams wird nie aktualisiert. Der Download wird mit den SHA-256-Prüfsummen des Release abgeglichen. Bei der Portable-Version führt der Hinweis zur Download-Seite.
 - **Läuft im Hintergrund**: Schließt du das Fenster, bleibt das Programm im Infobereich. Rechtsklick auf das Symbol zeigt Pause, Wiederherstellen und Beenden.
 - **Hilfe eingebaut**: Willkommensbildschirm, Einrichtungs-Assistent in vier Schritten, (i)-Erklärungen neben den Einstellungen und eine Hilfe-Seite.
 
@@ -172,7 +173,7 @@ Deine normale Auflösung kommt zurück, wenn der Stream endet, beim Beenden und 
 <details>
 <summary><b>Verändert es Steam oder Spiele, und braucht es Adminrechte?</b></summary>
 
-Nein. Es liest nur die Protokolldateien von Steam und ändert Windows-Anzeigeeinstellungen. Nichts wird in Steam oder Spiele eingeschleust, zum Ausführen braucht es keine Adminrechte, und es sendet nichts.
+Nein. Es liest nur die Protokolldateien von Steam und ändert Windows-Anzeigeeinstellungen. Nichts wird in Steam oder Spiele eingeschleust, zum Ausführen braucht es keine Adminrechte, und es sendet keine Daten über dich. Der einzige Netzwerkzugriff ist die Update-Prüfung bei GitHub, die du in den Einstellungen abschalten kannst.
 </details>
 
 <details>

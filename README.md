@@ -58,6 +58,7 @@ Further features:
 - **Safe restore**: the old display comes back when the stream ends, when you quit the program, and on the next start after a crash. In "Change resolution" mode the change is never saved permanently, so a Windows restart also restores it.
 - **Fixed normal resolution**: on first start the program records your normal resolution and refresh rate. After every stream the monitor goes back to exactly that, even if the resolution changed during the stream (for example because you switched the screen on). You can change it in Settings, or pick "Automatic" to restore whatever was set before the stream.
 - **Test**: try a profile for 20 seconds; afterwards it switches back on its own.
+- **Updates**: the program looks for new versions on GitHub once a day, tells you, and installs them on request with one click (or on its own, if you switch that on). It never updates during a stream. The download is checked against the release's SHA-256 checksums. Portable copies link to the download page instead.
 - **Runs in the background**: closing the window keeps the program in the notification area. Right-click the icon to pause, restore or quit.
 - **Help built in**: a welcome screen, a four-step setup assistant, (i) explanations next to settings and a help page.
 
@@ -172,7 +173,7 @@ Your normal resolution comes back when the stream ends, when you quit, and on th
 <details>
 <summary><b>Does it change Steam or my games, and does it need admin rights?</b></summary>
 
-No. It only reads Steam's log files and changes Windows display settings. Nothing is injected into Steam or games, no admin rights are needed to run it, and nothing is sent anywhere.
+No. It only reads Steam's log files and changes Windows display settings. Nothing is injected into Steam or games, no admin rights are needed to run it, and it sends no data about you. The only network access is the update check on GitHub, which you can switch off in Settings.
 </details>
 
 <details>

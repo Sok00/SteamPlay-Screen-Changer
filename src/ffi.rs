@@ -387,6 +387,7 @@ extern "system" {
     pub fn CreateEventW(lpEventAttributes: *const c_void, bManualReset: BOOL, bInitialState: BOOL, lpName: *const u16) -> HANDLE;
     pub fn OpenEventW(dwDesiredAccess: u32, bInheritHandle: BOOL, lpName: *const u16) -> HANDLE;
     pub fn SetEvent(hEvent: HANDLE) -> BOOL;
+    pub fn ResetEvent(hEvent: HANDLE) -> BOOL;
     pub fn OpenMutexW(dwDesiredAccess: u32, bInheritHandle: BOOL, lpName: *const u16) -> HANDLE;
     pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: u32) -> u32;
     pub fn GetCurrentProcessId() -> u32;
@@ -413,9 +414,66 @@ extern "system" {
     pub fn SetupDiDestroyDeviceInfoList(DeviceInfoSet: HANDLE) -> BOOL;
 }
 
+pub const NIM_MODIFY: u32 = 1;
+pub const NIF_INFO: u32 = 0x10;
+pub const NIIF_INFO: u32 = 1;
+pub const NIIF_RESPECT_QUIET_TIME: u32 = 0x80;
+
+#[repr(C)]
+pub struct NOTIFYICONDATAW {
+    pub cbSize: u32,
+    pub hWnd: HWND,
+    pub uID: u32,
+    pub uFlags: u32,
+    pub uCallbackMessage: u32,
+    pub hIcon: HICON,
+    pub szTip: [u16; 128],
+    pub dwState: u32,
+    pub dwStateMask: u32,
+    pub szInfo: [u16; 256],
+    pub uVersion: u32,
+    pub szInfoTitle: [u16; 64],
+    pub dwInfoFlags: u32,
+    pub guidItem: GUID,
+    pub hBalloonIcon: HICON,
+}
+
 #[link(name = "shell32")]
 extern "system" {
     pub fn ShellExecuteW(hwnd: HWND, lpOperation: *const u16, lpFile: *const u16, lpParameters: *const u16, lpDirectory: *const u16, nShowCmd: i32) -> HINSTANCE;
+    pub fn Shell_NotifyIconW(dwMessage: u32, lpData: *const NOTIFYICONDATAW) -> BOOL;
+}
+
+// --- WinHTTP (update check and download) ----------------------------------------------
+
+pub type HINTERNET = *mut c_void;
+pub const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+pub const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+pub const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+pub const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
+pub const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+#[link(name = "winhttp")]
+extern "system" {
+    pub fn WinHttpOpen(agent: *const u16, access_type: u32, proxy: *const u16, bypass: *const u16, flags: u32) -> HINTERNET;
+    pub fn WinHttpSetTimeouts(h: HINTERNET, resolve: i32, connect: i32, send: i32, receive: i32) -> BOOL;
+    pub fn WinHttpConnect(session: HINTERNET, server: *const u16, port: u16, reserved: u32) -> HINTERNET;
+    pub fn WinHttpOpenRequest(connect: HINTERNET, verb: *const u16, object: *const u16, version: *const u16, referrer: *const u16, accept_types: *const *const u16, flags: u32) -> HINTERNET;
+    pub fn WinHttpSendRequest(request: HINTERNET, headers: *const u16, headers_len: u32, optional: *const c_void, optional_len: u32, total_len: u32, context: usize) -> BOOL;
+    pub fn WinHttpReceiveResponse(request: HINTERNET, reserved: *mut c_void) -> BOOL;
+    pub fn WinHttpQueryHeaders(request: HINTERNET, info_level: u32, name: *const u16, buffer: *mut c_void, buffer_len: *mut u32, index: *mut u32) -> BOOL;
+    pub fn WinHttpReadData(request: HINTERNET, buffer: *mut c_void, to_read: u32, read: *mut u32) -> BOOL;
+    pub fn WinHttpCloseHandle(h: HINTERNET) -> BOOL;
+}
+
+// --- CNG (SHA-256 of the downloaded setup) --------------------------------------------
+
+/// Pseudo handle for SHA-256 (Windows 10 and later).
+pub const BCRYPT_SHA256_ALG_HANDLE: *mut c_void = 0x41 as *mut c_void;
+
+#[link(name = "bcrypt")]
+extern "system" {
+    pub fn BCryptHash(alg: *mut c_void, secret: *const u8, secret_len: u32, input: *const u8, input_len: u32, output: *mut u8, output_len: u32) -> i32;
 }
 
 // --- helpers ----------------------------------------------------------------------

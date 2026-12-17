@@ -180,6 +180,12 @@ pub struct Config {
     pub home: Option<HomeDisplay>,
     /// After a stream, always return to `home` instead of the mode saved before the stream
     pub home_fixed: bool,
+    /// Look for new versions on GitHub (once a day)
+    pub update_check: bool,
+    /// Install new versions without asking (never during a stream)
+    pub update_auto_install: bool,
+    /// Version the user chose to skip
+    pub update_skipped: String,
 }
 
 /// Fixed resolution the monitor returns to after every stream.
@@ -222,6 +228,9 @@ impl Default for Config {
             onboarded: false,
             home: None,
             home_fixed: true,
+            update_check: true,
+            update_auto_install: false,
+            update_skipped: String::new(),
         }
     }
 }
@@ -291,6 +300,14 @@ impl Config {
                 true
             }
             _ => false,
+        }
+    }
+
+    pub fn update_settings(&self) -> crate::updater::Settings {
+        crate::updater::Settings {
+            check: self.update_check,
+            auto_install: self.update_auto_install,
+            skipped: self.update_skipped.clone(),
         }
     }
 

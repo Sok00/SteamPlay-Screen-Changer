@@ -1,9 +1,9 @@
 ; SPDX-License-Identifier: GPL-3.0-or-later
 ; Inno Setup script for SteamPlay Screen Changer.
-; Build with tools\build-release.ps1 (or: ISCC.exe /DAppVersion=0.1.1 installer\setup.iss).
+; Build with tools\build-release.ps1 (or: ISCC.exe /DAppVersion=0.1.2 installer\setup.iss).
 
 #ifndef AppVersion
-  #define AppVersion "0.1.1"
+  #define AppVersion "0.1.2"
 #endif
 #ifndef SourceExe
   #define SourceExe "..\target\release\SteamPlayScreenChanger.exe"
@@ -88,6 +88,8 @@ Root: HKCU; Subkey: "{#RunKey}"; ValueType: string; ValueName: "{#AppName}"; Val
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+; Update started from the app (/SILENT ... /LAUNCH): start the new version again afterwards.
+Filename: "{app}\{#AppExe}"; Flags: nowait runasoriginaluser; Check: LaunchAfterUpdate
 
 [UninstallRun]
 ; Restore the display and quit a running instance before files are removed.
@@ -96,6 +98,17 @@ Filename: "{app}\{#AppExe}"; Parameters: "--quit"; Flags: runhidden waituntilter
 [Code]
 const
   SettingsDir = '{userappdata}\SteamPlay Screen Changer';
+
+{ True when the app's updater started Setup with /LAUNCH. }
+function LaunchAfterUpdate: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/LAUNCH') = 0 then
+      Result := True;
+end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
