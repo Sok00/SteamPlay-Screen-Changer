@@ -2,7 +2,7 @@
 # Builds the release files into dist\:
 #   SteamPlay-Screen-Changer-<version>-Setup.exe     (installer)
 #   SteamPlay-Screen-Changer-<version>-Portable.zip  (no installer)
-#   SHA256SUMS.txt
+#   SHA256SUMS.txt, SHA256SUMS.txt.sig (signed with the release key)
 # GitHub adds the source code archives to every release by itself.
 #
 # Usage (from the project folder):  powershell -File tools\build-release.ps1 [-TargetDir <cargo target dir>]
@@ -61,5 +61,15 @@ Remove-Item $stage -Recurse -Force
 Get-ChildItem $dist -File | Where-Object Name -ne "SHA256SUMS.txt" | Sort-Object Name | ForEach-Object {
     "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
 } | Set-Content (Join-Path $dist "SHA256SUMS.txt") -Encoding ascii
+
+# Signature: the app installs an update only if SHA256SUMS.txt is signed with the
+# release key (private key stays in %USERPROFILE%\.steamplay-release-key, see tools\release-key.ps1).
+& (Join-Path $PSScriptRoot "release-key.ps1") -Sign (Join-Path $dist "SHA256SUMS.txt")
+
+# Leak check: the private key must not be in the repository, the binary or the release files.
+$tracked = git ls-files | ForEach-Object { Join-Path $root $_ }
+$untracked = git ls-files --others --exclude-standard | ForEach-Object { Join-Path $root $_ }
+$files = @($tracked) + @($untracked) + @($exe) + @(Get-ChildItem $dist -File | ForEach-Object FullName)
+& (Join-Path $PSScriptRoot "release-key.ps1") -CheckLeak $files
 
 Get-ChildItem $dist | Format-Table Name, Length -AutoSize

@@ -8,7 +8,7 @@
 - Profiles per device and per game; "Match device" follows the device's output size, e.g. a Steam Deck docked to a TV.
 - Restore: after the stream, on quit and after a crash; returns to a fixed normal resolution detected on first start (or, optionally, to the mode set before the stream).
 - Not supported: Moonlight, Sunshine, Parsec streaming (Steam Remote Play only). Windows 10 and 11 only.
-- Updates: notifies about new releases and can download, verify (SHA-256) and install them; optional automatic install, never during a stream.
+- Updates: notifies about new releases and can download and install them; HTTPS to GitHub hosts only, the checksum list must carry the project's ECDSA signature and the file must match it; optional automatic install, never during a stream.
 - Interface in English and German.
 
 ## Links

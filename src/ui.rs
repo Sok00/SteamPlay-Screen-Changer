@@ -67,7 +67,7 @@ thread_local! {
 fn refresh_update_item(updates: &Updater) {
     let text = match updates.state() {
         updater::State::Available(r) => trf!("Update auf Version {} installieren", "Install update to version {}", r.version),
-        updater::State::Downloading(r, p) => trf!("Update auf {} wird geladen ({p} %)", "Downloading update to {} ({p} %)", r.version),
+        updater::State::Downloading(r, p, _) => trf!("Update auf {} wird geladen ({p} %)", "Downloading update to {} ({p} %)", r.version),
         updater::State::Installing(_) => tr!("Update wird installiert …", "Installing update …").to_string(),
         _ => tr!("Nach Updates suchen", "Check for updates").to_string(),
     };
@@ -2161,9 +2161,15 @@ impl App {
                 });
                 ui.add_space(4.0);
             }
-            updater::State::Downloading(r, p) => {
+            updater::State::Downloading(r, p, url) => {
                 banner(ui, CELL, BORDER, ACCENT, |ui| {
-                    ui.label(trf!("Update auf {} wird geladen: {p} %", "Downloading update to {}: {p} %", r.version));
+                    ui.vertical(|ui| {
+                        ui.label(trf!("Update auf {} wird geladen: {p} %", "Downloading update to {}: {p} %", r.version));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(tr!("Sichere Verbindung zu", "Secure connection to")).size(12.0).color(TEXT2));
+                            ui.label(RichText::new(url.as_str()).size(12.0).monospace().color(TEXT));
+                        });
+                    });
                 });
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
                 ui.add_space(4.0);
@@ -2202,7 +2208,7 @@ impl App {
                 updater::State::Checking => tr!("Suche …", "Checking …").to_string(),
                 updater::State::UpToDate => tr!("Das ist die neueste Version.", "This is the latest version.").to_string(),
                 updater::State::Available(r) => trf!("Version {} ist verfügbar.", "Version {} is available.", r.version),
-                updater::State::Downloading(r, p) => trf!("Lade {}: {p} %", "Downloading {}: {p} %", r.version),
+                updater::State::Downloading(r, p, _) => trf!("Lade {}: {p} %", "Downloading {}: {p} %", r.version),
                 updater::State::Installing(r) => trf!("Installiere {} …", "Installing {} …", r.version),
                 updater::State::Failed(e) => trf!("Fehler: {e}", "Error: {e}"),
                 updater::State::Idle => String::new(),

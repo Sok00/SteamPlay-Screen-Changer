@@ -27,6 +27,7 @@ mod logger;
 mod parsec;
 mod steam;
 mod ui;
+mod update_key;
 mod updater;
 mod viewer;
 mod winutil;

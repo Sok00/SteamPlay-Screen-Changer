@@ -452,6 +452,12 @@ pub const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
 pub const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
 pub const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
 pub const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+pub const WINHTTP_QUERY_LOCATION: u32 = 33;
+pub const WINHTTP_OPTION_SECURE_PROTOCOLS: u32 = 84;
+pub const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+pub const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
+pub const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2: u32 = 0x800;
+pub const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3: u32 = 0x2000;
 
 #[link(name = "winhttp")]
 extern "system" {
@@ -464,6 +470,7 @@ extern "system" {
     pub fn WinHttpQueryHeaders(request: HINTERNET, info_level: u32, name: *const u16, buffer: *mut c_void, buffer_len: *mut u32, index: *mut u32) -> BOOL;
     pub fn WinHttpReadData(request: HINTERNET, buffer: *mut c_void, to_read: u32, read: *mut u32) -> BOOL;
     pub fn WinHttpCloseHandle(h: HINTERNET) -> BOOL;
+    pub fn WinHttpSetOption(h: HINTERNET, option: u32, buffer: *const c_void, len: u32) -> BOOL;
 }
 
 // --- CNG (SHA-256 of the downloaded setup) --------------------------------------------
@@ -474,6 +481,11 @@ pub const BCRYPT_SHA256_ALG_HANDLE: *mut c_void = 0x41 as *mut c_void;
 #[link(name = "bcrypt")]
 extern "system" {
     pub fn BCryptHash(alg: *mut c_void, secret: *const u8, secret_len: u32, input: *const u8, input_len: u32, output: *mut u8, output_len: u32) -> i32;
+    pub fn BCryptOpenAlgorithmProvider(alg: *mut *mut c_void, alg_id: *const u16, implementation: *const u16, flags: u32) -> i32;
+    pub fn BCryptCloseAlgorithmProvider(alg: *mut c_void, flags: u32) -> i32;
+    pub fn BCryptImportKeyPair(alg: *mut c_void, import_key: *mut c_void, blob_type: *const u16, key: *mut *mut c_void, input: *const u8, input_len: u32, flags: u32) -> i32;
+    pub fn BCryptVerifySignature(key: *mut c_void, padding: *const c_void, hash: *const u8, hash_len: u32, signature: *const u8, signature_len: u32, flags: u32) -> i32;
+    pub fn BCryptDestroyKey(key: *mut c_void) -> i32;
 }
 
 // --- helpers ----------------------------------------------------------------------

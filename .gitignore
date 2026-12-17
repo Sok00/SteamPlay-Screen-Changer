@@ -10,3 +10,12 @@ claude*.md
 .claude*
 *.claude
 .mcp.json
+# Release signing key: never in the repository (only the public key in src/update_key.rs)
+*.dpapi
+*release-key*backup*
+*key-backup*
+.steamplay-release-key/
+*.pem
+*.key
+*.pfx
+*.p12
