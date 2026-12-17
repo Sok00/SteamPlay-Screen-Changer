@@ -118,6 +118,8 @@ pub struct App {
     start_hidden: bool,
     autostart: bool,
     adding_device: bool,
+    /// Put the cursor into the new device field once it opens
+    focus_new_name: bool,
     new_name: String,
     game_search: String,
     manual_game: String,
@@ -370,18 +372,18 @@ fn interact_anim(ui: &Ui, resp: &Response, enabled: bool) -> (f32, f32) {
 
 /// Click feedback: a soft light that follows the exact rounded shape of the widget,
 /// grows a little and fades out.
-fn click_ripple(ui: &Ui, resp: &Response, body: Rect, radius: f32) {
+fn click_ripple(ui: &Ui, resp: &Response, body: Rect, radius: f32) -> f32 {
     let key = resp.id.with("ripple");
     let now = ui.input(|i| i.time);
     if resp.clicked() {
         ui.data_mut(|d| d.insert_temp(key, now));
     }
-    let Some(t0) = ui.data(|d| d.get_temp::<f64>(key)) else { return };
+    let Some(t0) = ui.data(|d| d.get_temp::<f64>(key)) else { return 0.0 };
     const DUR: f64 = 0.35;
     let age = now - t0;
     if age > DUR {
         ui.data_mut(|d| d.remove::<f64>(key));
-        return;
+        return 0.0;
     }
     let k = (age / DUR) as f32;
     let fade = 1.0 - ease_out(k);
@@ -396,6 +398,7 @@ fn click_ripple(ui: &Ui, resp: &Response, body: Rect, radius: f32) {
         StrokeKind::Outside,
     );
     ui.ctx().request_repaint();
+    fade
 }
 
 const KEYBOARD_NAV: &str = "keyboard_nav";
@@ -474,9 +477,8 @@ fn button_ex(ui: &mut Ui, text: &str, icon: Option<BtnIcon>, kind: Btn, enabled:
         };
         let alpha = if enabled { 1.0 } else { 0.4 };
         ui.painter().rect(body, radius, bg.gamma_multiply(alpha), stroke, StrokeKind::Inside);
-        if enabled && !is_link {
-            click_ripple(ui, &resp, body, radius);
-        }
+        // Click feedback; links get it as a rounded pill around the text.
+        let flash = if enabled { click_ripple(ui, &resp, body, if is_link { body.height() / 2.0 } else { radius }) } else { 0.0 };
         // Links: brighter on hover, a little dimmer while pressed.
         let fg = if is_link { lerp_color(lerp_color(fg, Color32::WHITE, h * 0.35), fg, d * 0.6) } else { fg };
         let color = fg.gamma_multiply(alpha);
@@ -490,11 +492,11 @@ fn button_ex(ui: &mut Ui, text: &str, icon: Option<BtnIcon>, kind: Btn, enabled:
             }
             None => {
                 let pos = body.center() - galley.size() / 2.0;
-                if is_link && h > 0.01 {
-                    // Underline grows from the middle.
+                if is_link && (h > 0.01 || flash > 0.01) {
+                    // Underline grows from the middle on hover and flashes to full width on click.
                     let y = pos.y + galley.size().y + 1.0;
                     let mid = pos.x + galley.size().x / 2.0;
-                    let half = galley.size().x / 2.0 * ease_out(h);
+                    let half = galley.size().x / 2.0 * ease_out(h.max(flash));
                     ui.painter().line_segment([Pos2::new(mid - half, y), Pos2::new(mid + half, y)], Stroke::new(1.2_f32, color.gamma_multiply(0.8)));
                 }
                 ui.painter().galley_with_override_text_color(pos, galley, color);
@@ -910,6 +912,7 @@ fn nav_background(ui: &Ui, resp: &Response, rect: Rect, selected: bool) {
         ui.painter().rect_filled(bar, 1.5, ACCENT);
     }
     click_ripple(ui, resp, body, 10.0);
+
 }
 
 fn nav_simple(ui: &mut Ui, selected: bool, g: Glyph, title: &str) -> Response {
@@ -1023,6 +1026,7 @@ impl App {
             start_hidden,
             autostart: config::autostart_enabled(),
             adding_device: false,
+            focus_new_name: false,
             new_name: String::new(),
             game_search: String::new(),
             manual_game: String::new(),
@@ -1523,9 +1527,16 @@ impl App {
                         self.sel = Sel::Device(i);
                     }
                 }
+                // The input row fades in and slides into place; the link fades back in on cancel.
+                let open = ease_out(ui.ctx().animate_bool_with_time(egui::Id::new("add_device_open"), self.adding_device, 0.22));
                 if self.adding_device {
                     ui.horizontal(|ui| {
+                        ui.multiply_opacity(open);
+                        ui.add_space((1.0 - open) * 16.0);
                         let te = text_field(ui, &mut self.new_name, tr!("Name wie in Steam", "Name as in Steam"), ui.available_width() - 100.0);
+                        if std::mem::take(&mut self.focus_new_name) {
+                            te.request_focus();
+                        }
                         let name = self.new_name.trim().to_string();
                         let ok = !name.is_empty() && name != FALLBACK && !self.cfg.has_device(&name);
                         let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1539,8 +1550,15 @@ impl App {
                             self.adding_device = false;
                         }
                     });
-                } else if link_button(ui, tr!("+  Gerät hinzufügen", "+  Add device")).clicked() {
-                    self.adding_device = true;
+                } else {
+                    let r = ui.scope(|ui| {
+                        ui.multiply_opacity(1.0 - open);
+                        link_button(ui, tr!("+  Gerät hinzufügen", "+  Add device"))
+                    });
+                    if r.inner.clicked() {
+                        self.adding_device = true;
+                        self.focus_new_name = true;
+                    }
                 }
 
                 ui.add_space(10.0);
