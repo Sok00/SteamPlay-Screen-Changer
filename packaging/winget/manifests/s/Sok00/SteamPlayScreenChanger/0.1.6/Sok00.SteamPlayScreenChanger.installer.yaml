@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
 PackageIdentifier: Sok00.SteamPlayScreenChanger
-PackageVersion: 0.1.5
+PackageVersion: 0.1.6
 MinimumOSVersion: 10.0.0.0
 InstallerType: inno
 UpgradeBehavior: install
@@ -9,15 +9,15 @@ ReleaseDate: 2026-12-18
 Installers:
 - Architecture: x64
   Scope: machine
-  InstallerUrl: https://github.com/Sok00/SteamPlay-Screen-Changer/releases/download/v0.1.5/SteamPlay-Screen-Changer-0.1.5-Setup.exe
-  InstallerSha256: 3ED2D61F1E2F1EC25842861D24B9498E6468E239902AF8C3525C63070A554867
+  InstallerUrl: https://github.com/Sok00/SteamPlay-Screen-Changer/releases/download/v0.1.6/SteamPlay-Screen-Changer-0.1.6-Setup.exe
+  InstallerSha256: 2EC3A1C99605329EEF18E217C55E708B95B1DA92EA47E6EFBBE99F219B786C2A
   InstallerSwitches:
     Custom: /ALLUSERS
   ElevationRequirement: elevatesSelf
 - Architecture: x64
   Scope: user
-  InstallerUrl: https://github.com/Sok00/SteamPlay-Screen-Changer/releases/download/v0.1.5/SteamPlay-Screen-Changer-0.1.5-Setup.exe
-  InstallerSha256: 3ED2D61F1E2F1EC25842861D24B9498E6468E239902AF8C3525C63070A554867
+  InstallerUrl: https://github.com/Sok00/SteamPlay-Screen-Changer/releases/download/v0.1.6/SteamPlay-Screen-Changer-0.1.6-Setup.exe
+  InstallerSha256: 2EC3A1C99605329EEF18E217C55E708B95B1DA92EA47E6EFBBE99F219B786C2A
   InstallerSwitches:
     Custom: /CURRENTUSER
 ManifestType: installer

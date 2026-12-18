@@ -319,6 +319,9 @@ pub fn restore_layout(saved: &[DisplayInfo], park: Option<&str>) -> Result<(), S
         if !current.iter().any(|c| c.device.eq_ignore_ascii_case(&d.device)) {
             continue; // display no longer exists
         }
+        if d.monitor_id.is_empty() {
+            continue; // placeholder Windows kept while every monitor was off
+        }
         right_edge = right_edge.max(d.x + d.width as i32);
         let mode = if d.width > 0 { Some(Mode { width: d.width, height: d.height, hz: d.hz }) } else { None };
         if let Err(e) = stage(&d.device, mode, Some((d.x, d.y)), d.primary) {

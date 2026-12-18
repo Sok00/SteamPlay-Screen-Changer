@@ -14,7 +14,7 @@ use eframe::egui::{
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,6 +61,8 @@ thread_local! {
     static TRAY: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
     // Tray menu entry for updates; its text follows the update state.
     static UPDATE_ITEM: RefCell<Option<MenuItem>> = const { RefCell::new(None) };
+    // Tray menu "pause" entry; its check mark follows the controller (emergency stop).
+    static PAUSE_ITEM: RefCell<Option<CheckMenuItem>> = const { RefCell::new(None) };
 }
 
 /// Sets the tray menu's update entry to match the update state (main thread only).
@@ -142,6 +144,27 @@ pub struct App {
     info: Option<(String, bool)>,
     guide: Guide,
     logo: Option<egui::TextureHandle>,
+    /// Unsaved changes to a program profile (programs apply only after "Save")
+    prog_draft: Option<ProgDraft>,
+    /// Where the "test before saving?" question stands
+    prog_ask: ProgAsk,
+}
+
+/// A program profile being edited. Only valid while the saved profile at `idx`
+/// still equals `orig`, so moving or removing programs drops it.
+struct ProgDraft {
+    idx: usize,
+    orig: Profile,
+    edit: Profile,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ProgAsk {
+    None,
+    /// "Save" was clicked: test first?
+    Confirm,
+    /// A test was asked for; `seen` once it ran
+    Testing { seen: bool },
 }
 
 /// State of the setup assistant.
@@ -319,6 +342,7 @@ fn create_tray(ctx: &egui::Context, tx: Sender<Command>, updates: Updater) {
         quit_keep.id().clone(),
     );
     UPDATE_ITEM.with(|i| *i.borrow_mut() = Some(update));
+    PAUSE_ITEM.with(|i| *i.borrow_mut() = Some(pause));
 
     let (size, px) = crate::icon::sized(crate::icon::small_icon_size());
     let icon = tray_icon::Icon::from_rgba(px, size, size).ok();
@@ -339,13 +363,18 @@ fn create_tray(ctx: &egui::Context, tx: Sender<Command>, updates: Updater) {
     TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
         // Runs before the menu opens: bring the update entry up to date.
         refresh_update_item(&updates_tray);
+        let paused = crate::controller::PAUSED.load(Ordering::Relaxed);
+        PAUSE_ITEM.with(|i| {
+            if let Some(item) = i.borrow().as_ref() {
+                item.set_checked(paused);
+            }
+        });
         if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
             winutil::show_main();
             c1.request_repaint();
         }
     }));
     let c2 = ctx.clone();
-    let paused = AtomicBool::new(false);
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
         let (open_id, viewer_id, pull_id, restore_id, pause_id, quit_id, update_id, quit_keep_id) = &ids;
         if e.id == *open_id {
@@ -358,8 +387,8 @@ fn create_tray(ctx: &egui::Context, tx: Sender<Command>, updates: Updater) {
         } else if e.id == *restore_id {
             let _ = tx.send(Command::Restore);
         } else if e.id == *pause_id {
-            let now = !paused.load(Ordering::Relaxed);
-            paused.store(now, Ordering::Relaxed);
+            let now = !crate::controller::PAUSED.load(Ordering::Relaxed);
+            crate::controller::PAUSED.store(now, Ordering::Relaxed);
             let _ = tx.send(Command::Pause(now));
         } else if e.id == *quit_id {
             exit_app(&tx);
@@ -736,8 +765,8 @@ fn info_text(title: &str) -> Option<&'static str> {
             "Change resolution: your monitor runs at a different resolution while you stream. It's the simplest and most reliable option.\n\nVirtual display: Steam streams an extra, invisible display. Your monitor stays untouched, and a preview window shows you what's being streamed."
         ),
         "Programme" | "Programs" => tr!(
-            "Für alles außerhalb von Remote Play, etwa OBS beim Streamen auf Twitch: Solange das Programm läuft, gilt seine Auflösung und Bildwiederholrate. Wird es beendet, kommt die alte Anzeige zurück.\n\nErkannt wird das Programm am Dateinamen der .exe. Was gilt, wenn zugleich ein Stream oder mehrere Programme laufen, legst du in den Einstellungen fest.",
-            "For anything outside Remote Play, such as OBS while streaming to Twitch: while the program runs, its resolution and refresh rate apply. When it quits, your old display comes back.\n\nThe program is recognised by the file name of its .exe. Settings decide what applies when a stream or several programs run at the same time."
+            "Für alles außerhalb von Remote Play, etwa OBS beim Streamen auf Twitch: Solange das Programm läuft, gilt seine Auflösung oder sein virtueller Bildschirm. Wird es beendet, kommt die alte Anzeige zurück.\n\nÄnderungen gelten erst nach „Speichern“. Vorher fragt das Programm, ob du sie erst testen willst.\n\nErkannt wird das Programm am Dateinamen der .exe. Was gilt, wenn zugleich ein Stream oder mehrere Programme laufen, legst du in den Einstellungen fest.",
+            "For anything outside Remote Play, such as OBS while streaming to Twitch: while the program runs, its resolution or virtual display applies. When it quits, your old display comes back.\n\nChanges apply only after “Save”. Before that, the app asks whether you want to test them first.\n\nThe program is recognised by the file name of its .exe. Settings decide what applies when a stream or several programs run at the same time."
         ),
         "Während das Programm läuft" | "While the program runs" => tr!(
             "Eine Skizze deiner echten Bildschirme. Blau markiert, was sich ändert, solange das Programm läuft. Danach stellt das Programm alles wieder her.",
@@ -1174,7 +1203,9 @@ fn coffee_button(ui: &mut Ui) -> Response {
 
 /// Sidebar line for a program profile, with the refresh rate (the usual reason for one).
 fn program_summary(p: &Profile) -> String {
-    if p.enabled {
+    if p.enabled && p.mode == ProfileMode::Virtual {
+        trf!("Virtuell {} × {}", "Virtual {} × {}", p.virt_width, p.virt_height)
+    } else if p.enabled {
         format!("{} × {} @ {} Hz", p.width, p.height, p.hz)
     } else {
         tr!("Aus", "Off").into()
@@ -1336,6 +1367,8 @@ impl App {
             info: None,
             guide: Guide::default(),
             logo: None,
+            prog_draft: None,
+            prog_ask: ProgAsk::None,
         }
         .with_start_page()
     }
@@ -1354,7 +1387,17 @@ impl App {
                 self.windowed = Some(["Discord.exe", "obs64.exe", "Spotify.exe"].map(String::from).to_vec());
                 Sel::AddProgram
             }
-            "program" if !self.cfg.programs.is_empty() => Sel::Program(0),
+            "program" if !self.cfg.programs.is_empty() => {
+                // SPSC_TEXT=unsaved|ask shows the save step with a made-up change.
+                let ask = std::env::var("SPSC_TEXT").unwrap_or_default();
+                if ask == "unsaved" || ask == "ask" {
+                    let orig = self.cfg.programs[0].clone();
+                    let edit = Profile { mode: ProfileMode::Virtual, ..orig.clone() };
+                    self.prog_draft = Some(ProgDraft { idx: 0, orig, edit });
+                    self.prog_ask = if ask == "ask" { ProgAsk::Confirm } else { ProgAsk::None };
+                }
+                Sel::Program(0)
+            }
             "adddevice" => {
                 self.adding_device = true;
                 self.new_name = std::env::var("SPSC_TEXT").unwrap_or_default();
@@ -1835,6 +1878,12 @@ impl App {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                     status_dot(ui, r.center(), dot, st.applied.is_some());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if st.paused {
+                            if chip(ui, false, tr!("Fortsetzen", "Resume")).on_hover_text(tr!("Automatische Umstellung wieder einschalten", "Switch automatic switching back on")).clicked() {
+                                crate::controller::PAUSED.store(false, Ordering::Relaxed);
+                                let _ = self.tx.send(Command::Pause(false));
+                            }
+                        }
                         // Preview of the virtual display, whenever there is one.
                         if st.virtual_available {
                             let hint = if st.viewer_open { tr!("Vorschaufenster schließen", "Close the preview window") } else { tr!("Zeigt den virtuellen Bildschirm in einem Fenster", "Shows the virtual display in a window") };
@@ -2021,11 +2070,16 @@ impl App {
         let mut p = match kind {
             PKind::Device => self.cfg.profiles[idx].clone(),
             PKind::Game => self.cfg.games[idx].clone(),
-            PKind::Program => self.cfg.programs[idx].clone(),
+            PKind::Program => {
+                let saved = &self.cfg.programs[idx];
+                match self.prog_draft.as_ref().filter(|d| d.idx == idx && d.orig == *saved) {
+                    Some(d) => d.edit.clone(),
+                    None => saved.clone(),
+                }
+            }
         };
         if is_prog {
-            // Programs run on this PC: only "change resolution", always fixed.
-            p.mode = ProfileMode::Resolution;
+            // Programs run on this PC: there is no device to follow.
             p.auto_res = false;
         }
         let key = if is_prog { p.program_key() } else { p.key(is_game) };
@@ -2155,21 +2209,22 @@ impl App {
         };
         let enabled = p.enabled;
         muted_region(ui, enabled, |ui| {
-            if !is_prog {
-                section_label(ui, tr!(" Modus", " Mode"));
-                segmented(ui, &mut p.mode);
-                ui.add_space(10.0);
-            }
+            section_label(ui, tr!(" Modus", " Mode"));
+            segmented(ui, &mut p.mode);
+            ui.add_space(10.0);
             let sketch_title = if is_prog { tr!("Während das Programm läuft", "While the program runs") } else { tr!("Während des Streams", "While streaming") };
             self.sketch_card(ui, &p.with_client_size(known), sketch_title);
             match p.mode {
                 ProfileMode::Resolution => self.resolution_group(ui, &mut p, known, is_device, !is_prog),
-                ProfileMode::Virtual => self.virtual_groups(ui, &mut p, st, known, is_device),
+                ProfileMode::Virtual => self.virtual_groups(ui, &mut p, st, known, is_device, is_prog),
             }
         });
 
         ui.add_space(16.0);
         let stream_profile_active = st.applied.as_ref().is_some_and(|a| !a.is_test);
+        if is_prog {
+            // filled in below, once the input is checked
+        } else {
         ui.horizontal(|ui| {
             if st.applied.as_ref().is_some_and(|a| a.is_test) {
                 if primary_button(ui, &trf!("Test beenden ({} s)", "Stop test ({} s)", st.test_remaining.unwrap_or(0))).clicked() {
@@ -2189,13 +2244,14 @@ impl App {
                     .color(TEXT2),
             );
         });
+        }
         if let Some((msg, ok)) = &self.info {
             ui.add_space(6.0);
             ui.label(RichText::new(msg).color(if *ok { GREEN } else { RED }));
         }
 
         // Order matters only when the list decides between programs.
-        if is_prog && self.cfg.program_order == ProgramOrder::List && self.cfg.programs.len() > 1 {
+        if is_prog && self.cfg.program_order == ProgramOrder::List && self.cfg.programs.len() > 1 && p == self.cfg.programs[idx] {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(trf!("Platz {} von {} in der Liste. Weiter oben gewinnt.", "Position {} of {} in the list. Higher up wins.", idx + 1, self.cfg.programs.len())).size(12.5).color(TEXT2));
@@ -2230,7 +2286,7 @@ impl App {
             ui.label(RichText::new(tr!("Bitte einen Namen eingeben.", "Please enter a name.")).color(RED));
         } else if is_prog && !crate::programs::valid_exe_name(&p.device) {
             ui.label(RichText::new(tr!("Nur der Dateiname, der auf .exe endet, ohne Ordner, z. B. obs64.exe.", "Just the file name ending in .exe, no folder, e.g. obs64.exe.")).color(RED));
-        } else {
+        } else if !is_prog {
             let list = match kind {
                 PKind::Device => &mut self.cfg.profiles,
                 PKind::Game => &mut self.cfg.games,
@@ -2238,6 +2294,13 @@ impl App {
             };
             if list[idx] != p {
                 list[idx] = p.clone();
+            }
+        }
+        if is_prog {
+            let valid = !dup && !p.device.trim().is_empty() && crate::programs::valid_exe_name(&p.device);
+            self.program_save_block(ui, st, idx, &p, valid);
+            if self.sel != Sel::Program(idx) {
+                return;
             }
         }
         if !p.is_fallback() {
@@ -2251,6 +2314,136 @@ impl App {
                 }
                 self.sel = Sel::Device(0);
             }
+        }
+    }
+
+    /// Programs: changes wait for "Save", which first asks whether to test them.
+    fn program_save_block(&mut self, ui: &mut Ui, st: &Status, idx: usize, p: &Profile, valid: bool) {
+        let saved = self.cfg.programs[idx].clone();
+        let dirty = *p != saved;
+        if dirty {
+            self.prog_draft = Some(ProgDraft { idx, orig: saved.clone(), edit: p.clone() });
+        } else {
+            if self.prog_draft.as_ref().is_some_and(|d| d.idx == idx) {
+                self.prog_draft = None;
+            }
+            self.prog_ask = ProgAsk::None;
+        }
+        let test_running = st.applied.as_ref().is_some_and(|a| a.is_test);
+        // A stream must not be disturbed; a program profile steps aside for a test.
+        let can_test = !st.applied.as_ref().is_some_and(|a| !a.is_test && a.program.is_none());
+        if let ProgAsk::Testing { seen: false } = self.prog_ask {
+            if test_running {
+                self.prog_ask = ProgAsk::Testing { seen: true };
+            }
+        }
+        let mut save = false;
+        let mut discard = false;
+        let mut test = false;
+        let note = |ui: &mut Ui, t: &str| {
+            ui.label(RichText::new(t).size(12.5).color(TEXT2));
+        };
+
+        if test_running {
+            ui.horizontal(|ui| {
+                if primary_button(ui, &trf!("Test beenden ({} s)", "Stop test ({} s)", st.test_remaining.unwrap_or(0))).clicked() {
+                    let _ = self.tx.send(Command::Restore);
+                }
+                note(ui, tr!("Danach kommt die alte Anzeige zurück. Gespeichert ist noch nichts.", "Afterwards your old display comes back. Nothing is saved yet."));
+            });
+        } else if !dirty {
+            ui.horizontal(|ui| {
+                let b = ui.add_enabled_ui(can_test, |ui| primary_button(ui, &trf!("Profil {TEST_SECONDS} Sekunden testen", "Test profile for {TEST_SECONDS} seconds"))).inner;
+                if b.clicked() {
+                    test = true;
+                }
+                note(ui, tr!("Alles gespeichert. Es gilt, sobald das Programm läuft.", "Everything is saved. It applies while the program runs."));
+            });
+        } else {
+            match self.prog_ask {
+                ProgAsk::None => {
+                    ui.horizontal(|ui| {
+                        if button(ui, tr!("Speichern", "Save"), Btn::Primary, valid).clicked() {
+                            if can_test {
+                                self.prog_ask = ProgAsk::Confirm;
+                            } else {
+                                save = true;
+                            }
+                        }
+                        if secondary_button(ui, tr!("Verwerfen", "Discard")).clicked() {
+                            discard = true;
+                        }
+                        note(ui, tr!("Nicht gespeichert. Die Änderungen gelten erst nach dem Speichern.", "Not saved. Changes apply only once you save them."));
+                    });
+                }
+                ProgAsk::Confirm => {
+                    banner(ui, CELL, BORDER, ACCENT, |ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(tr!("Vorher testen?", "Test first?")).family(sb()));
+                            ui.label(
+                                RichText::new(trf!(
+                                    "Die neue Einstellung gilt dann {TEST_SECONDS} Sekunden lang, danach kommt die alte Anzeige zurück. Speichern kannst du danach.",
+                                    "The new settings then apply for {TEST_SECONDS} seconds and your old display comes back afterwards. You can save after that."
+                                ))
+                                .size(12.5)
+                                .color(TEXT2),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if primary_button(ui, tr!("Erst testen", "Test first")).clicked() {
+                                    test = true;
+                                }
+                                if secondary_button(ui, tr!("Ohne Test speichern", "Save without testing")).clicked() {
+                                    save = true;
+                                }
+                                if button(ui, tr!("Abbrechen", "Cancel"), Btn::Link, true).clicked() {
+                                    self.prog_ask = ProgAsk::None;
+                                }
+                            });
+                        });
+                    });
+                }
+                ProgAsk::Testing { seen } => {
+                    ui.horizontal(|ui| {
+                        if button(ui, tr!("Speichern", "Save"), Btn::Primary, valid).clicked() {
+                            save = true;
+                        }
+                        if secondary_button(ui, tr!("Verwerfen", "Discard")).clicked() {
+                            discard = true;
+                        }
+                        if button(ui, tr!("Noch einmal testen", "Test again"), Btn::Link, can_test).clicked() {
+                            test = true;
+                        }
+                        note(
+                            ui,
+                            if seen {
+                                tr!("Test vorbei. Passt es? Dann speichern.", "Test done. Happy with it? Then save.")
+                            } else {
+                                tr!("Der Test startet …", "Starting the test …")
+                            },
+                        );
+                    });
+                }
+            }
+        }
+
+        if test {
+            let mut t = p.clone();
+            t.enabled = true;
+            let _ = self.tx.send(Command::Test(t));
+            if dirty {
+                self.prog_ask = ProgAsk::Testing { seen: false };
+            }
+        }
+        if save && valid {
+            self.cfg.programs[idx] = p.clone();
+            self.prog_draft = None;
+            self.prog_ask = ProgAsk::None;
+            self.info = Some((tr!("Gespeichert.", "Saved.").into(), true));
+        }
+        if discard {
+            self.prog_draft = None;
+            self.prog_ask = ProgAsk::None;
         }
     }
 
@@ -2404,11 +2597,13 @@ impl App {
         );
     }
 
-    fn virtual_groups(&mut self, ui: &mut Ui, p: &mut Profile, st: &Status, known: Option<(u32, u32)>, is_device: bool) {
+    fn virtual_groups(&mut self, ui: &mut Ui, p: &mut Profile, st: &Status, known: Option<(u32, u32)>, is_device: bool, is_prog: bool) {
         let candidates: Vec<DisplayInfo> = self.displays.iter().filter(|d| !d.primary && !d.is_parsec()).cloned().collect();
         group(ui, Some(tr!("Anzeige", "Display")), |ui| {
-            res_source_row(ui, p, known, is_device);
-            row(ui, false, tr!("Quelle des virtuellen Bildschirms", "Virtual display source"), None, |ui| {
+            if !is_prog {
+                res_source_row(ui, p, known, is_device);
+            }
+            row(ui, is_prog, tr!("Quelle des virtuellen Bildschirms", "Virtual display source"), None, |ui| {
                 let parsec_label = if st.parsec_installed { tr!("Parsec VDD (installiert)", "Parsec VDD (installed)") } else { tr!("Parsec VDD (nicht installiert)", "Parsec VDD (not installed)") };
                 let cur = match p.virt_source {
                     VirtualSource::Parsec => parsec_label,
@@ -2493,13 +2688,28 @@ impl App {
         });
 
         group(ui, Some(tr!("Verhalten", "Behaviour")), |ui| {
-            row(ui, true, tr!("Zum Hauptbildschirm machen", "Make it the main display"), Some(tr!("Damit Spiele direkt auf dem virtuellen Bildschirm starten", "So games start right on the virtual display")), |ui| {
+            let (primary_hint, move_title, move_hint, viewer_title) = if is_prog {
+                (
+                    tr!("Damit neue Fenster direkt auf dem virtuellen Bildschirm aufgehen", "So new windows open right on the virtual display").to_string(),
+                    tr!("Programmfenster dorthin verschieben", "Move the program's windows there"),
+                    trf!("Die offenen Fenster des Programms, wenn das Profil startet. Andere mit {}", "The program's open windows when the profile starts. Others with {}", winutil::hotkey_text()),
+                    tr!("Vorschaufenster öffnen, solange das Programm läuft", "Open preview while the program runs"),
+                )
+            } else {
+                (
+                    tr!("Damit Spiele direkt auf dem virtuellen Bildschirm starten", "So games start right on the virtual display").to_string(),
+                    tr!("Spielfenster dorthin verschieben", "Move the game window there"),
+                    trf!("Das gestreamte Spiel von selbst, andere Fenster mit {}", "The streamed game on its own, other windows with {}", winutil::hotkey_text()),
+                    tr!("Vorschaufenster beim Stream öffnen", "Open preview while streaming"),
+                )
+            };
+            row(ui, true, tr!("Zum Hauptbildschirm machen", "Make it the main display"), Some(&primary_hint), |ui| {
                 toggle(ui, &mut p.virt_primary);
             });
-            row(ui, false, tr!("Spielfenster dorthin verschieben", "Move the game window there"), Some(&trf!("Das gestreamte Spiel von selbst, andere Fenster mit {}", "The streamed game on its own, other windows with {}", winutil::hotkey_text())), |ui| {
+            row(ui, false, move_title, Some(&move_hint), |ui| {
                 toggle(ui, &mut p.virt_move_windows);
             });
-            row(ui, false, tr!("Vorschaufenster beim Stream öffnen", "Open preview while streaming"), Some(tr!("Zeigt den virtuellen Bildschirm als Fenster auf deinem Monitor", "Shows the virtual display in a window on your monitor")), |ui| {
+            row(ui, false, viewer_title, Some(tr!("Zeigt den virtuellen Bildschirm als Fenster auf deinem Monitor", "Shows the virtual display in a window on your monitor")), |ui| {
                 toggle(ui, &mut p.virt_viewer);
             });
         });
@@ -2579,7 +2789,7 @@ impl App {
         Self::header(
             ui,
             tr!("Programm hinzufügen", "Add program"),
-            tr!("Solange dieses Programm läuft, gilt eine eigene Auflösung und Bildwiederholrate. Danach kommt die alte Anzeige zurück.", "While this program runs, it gets its own resolution and refresh rate. Afterwards your old display comes back."),
+            tr!("Solange dieses Programm läuft, gilt eine eigene Auflösung oder ein virtueller Bildschirm. Danach kommt die alte Anzeige zurück.", "While this program runs, it gets its own resolution or a virtual display. Afterwards your old display comes back."),
             |_| {},
         );
         ui.add_space(12.0);
@@ -2625,8 +2835,14 @@ impl App {
             });
         });
         if let Some(name) = add {
-            self.cfg.programs.push(Profile::new_program(&name));
-            self.sel = Sel::Program(self.cfg.programs.len() - 1);
+            // Stored switched off; it only applies once "Save" is clicked.
+            let edit = Profile::new_program(&name);
+            let orig = Profile { enabled: false, ..edit.clone() };
+            self.cfg.programs.push(orig.clone());
+            let idx = self.cfg.programs.len() - 1;
+            self.prog_draft = Some(ProgDraft { idx, orig, edit });
+            self.prog_ask = ProgAsk::None;
+            self.sel = Sel::Program(idx);
             self.program_search.clear();
         }
     }
@@ -2770,6 +2986,11 @@ impl App {
             row(ui, false, tr!("Minimiert starten", "Start minimized"), Some(tr!("Beim Programmstart kein Fenster, nur das Symbol im Infobereich (unten rechts)", "No window at startup, just the icon in the notification area (bottom right)")), |ui| {
                 toggle(ui, &mut self.cfg.start_minimized);
             });
+            row(ui, false, tr!("Not-Aus", "Emergency stop"), Some(&trf!(
+                "{} setzt sofort alles zurück (Anzeige, virtueller Bildschirm, Vorschau, Test) und pausiert das Programm. Fortsetzen über das Tray-Menü oder die Statuskarte. Immer aktiv.",
+                "{} undoes everything right away (display, virtual display, preview, test) and pauses the app. Resume from the tray menu or the status card. Always on.",
+                winutil::emergency_hotkey_text()
+            )), |_| {});
             row(ui, false, tr!("Tastenkürzel für den virtuellen Bildschirm", "Virtual display shortcut"), Some(&trf!("{} schiebt das aktive Fenster dorthin. Gilt nach einem Neustart des Programms.", "{} moves the active window there. Takes effect after restarting the app.", winutil::hotkey_text())), |ui| {
                 toggle(ui, &mut self.cfg.hotkey_enabled);
             });

@@ -12,7 +12,11 @@ use crate::viewer::Viewer;
 use crate::winutil;
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Paused, as the controller sees it (the tray menu reads it for its check mark).
+pub static PAUSED: AtomicBool = AtomicBool::new(false);
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +31,8 @@ pub enum Command {
     CloseViewer,
     /// Pause automatic switching (new streams are ignored)
     Pause(bool),
+    /// Emergency stop: undo everything right now and pause
+    Emergency,
     /// Restore, then acknowledge through the channel
     Exit(Sender<()>),
     /// Quit without restoring: forget the saved restore state (so the next start doesn't
@@ -163,14 +169,19 @@ struct Want {
 
 pub fn spawn(cfg: Config, shared: Shared) -> Sender<Command> {
     let (tx, rx) = channel::<Command>();
-    if cfg.hotkey_enabled {
-        // Separate channel for the shortcut, forwarded to the control thread
-        let (htx, hrx) = channel::<()>();
-        winutil::spawn_hotkey_thread(htx, ());
+    {
+        // Shortcuts on their own channel, forwarded to the control thread.
+        // The emergency stop is always on; the window shortcut only if wanted.
+        let (htx, hrx) = channel::<winutil::Hotkey>();
+        winutil::spawn_hotkey_thread(htx, cfg.hotkey_enabled);
         let fwd = tx.clone();
         let _ = thread::Builder::new().name("hotkey-forward".into()).spawn(move || {
-            while hrx.recv().is_ok() {
-                if fwd.send(Command::MoveForeground).is_err() {
+            while let Ok(k) = hrx.recv() {
+                let cmd = match k {
+                    winutil::Hotkey::MoveWindow => Command::MoveForeground,
+                    winutil::Hotkey::Emergency => Command::Emergency,
+                };
+                if fwd.send(cmd).is_err() {
                     break;
                 }
             }
@@ -339,19 +350,34 @@ impl Worker {
     fn handle(&mut self, cmd: Command) -> bool {
         match cmd {
             Command::Config(c) => {
+                // A saved change to the program profile in use applies right away.
+                let changed = self.active.as_ref().filter(|a| a.program.is_some()).is_some_and(|a| {
+                    c.programs.iter().find(|p| p.program_key() == a.key).is_none_or(|p| p.enabled && *p != a.profile)
+                });
                 self.cfg = c;
+                if changed {
+                    log(tr!("Programmprofil gespeichert, es wird neu angewendet.", "Program profile saved; applying it again."));
+                    self.restore();
+                    self.hold_key = None;
+                }
                 self.sync_standby();
             }
             Command::Test(p) => {
-                if self.active.as_ref().is_some_and(|a| a.for_device.is_some() || a.program.is_some()) {
-                    log(tr!("Test nicht möglich: Gerade ist ein Profil aktiv.", "Can't test: a profile is active right now."));
+                // Never during a stream; a program profile steps aside for the test.
+                if self.active.as_ref().is_some_and(|a| a.for_device.is_some()) {
+                    log(tr!("Test nicht möglich: Gerade läuft ein Stream.", "Can't test: a stream is running right now."));
                     return true;
                 }
                 self.restore();
                 log(trf!("Test: Profil „{}“ gilt jetzt für {TEST_SECONDS} Sekunden.", "Test: profile “{}” applies for {TEST_SECONDS} seconds.", p.title()));
                 let key = format!("test:{}", p.device);
                 match self.apply(&p, key, None) {
-                    Ok(()) => self.test_until = Some(Instant::now() + Duration::from_secs(TEST_SECONDS)),
+                    Ok(()) => {
+                        self.test_until = Some(Instant::now() + Duration::from_secs(TEST_SECONDS));
+                        if self.cfg.has_program(&p.device) {
+                            self.move_program_windows(&p.device);
+                        }
+                    }
                     Err(e) => self.fail(e),
                 }
             }
@@ -374,7 +400,23 @@ impl Worker {
             Command::CloseViewer => self.close_viewer(),
             Command::Pause(on) => {
                 self.paused = on;
+                PAUSED.store(on, Ordering::Relaxed);
                 log(if on { tr!("Pausiert.", "Paused.") } else { tr!("Pause beendet.", "Resumed.") });
+                self.sync_standby();
+            }
+            Command::Emergency => {
+                log(tr!(
+                    "Not-Aus: Alles wird zurückgesetzt, das Programm pausiert. Fortsetzen über das Tray-Menü oder das Programmfenster.",
+                    "Emergency stop: undoing everything, the app is paused. Resume from the tray menu or the app window."
+                ));
+                self.paused = true;
+                PAUSED.store(true, Ordering::Relaxed);
+                self.test_until = None;
+                self.hold_key = None;
+                self.pending_moves.clear();
+                self.close_viewer();
+                self.restore();
+                self.remove_standby();
             }
             Command::Exit(done) => {
                 log(tr!("Programm wird beendet, die alte Anzeige kommt zurück.", "Quitting; restoring the original display."));
@@ -533,6 +575,9 @@ impl Worker {
         let key = w.key.clone();
         match self.apply(&w.profile, w.key, w.device) {
             Ok(()) => {
+                if let Some(exe) = &w.program {
+                    self.move_program_windows(exe);
+                }
                 if let Some(a) = self.active.as_mut() {
                     a.program = w.program;
                 }
@@ -567,8 +612,20 @@ impl Worker {
         };
         for (_, h) in due {
             if winutil::move_window_to(h as crate::ffi::HWND, mon, work) {
-                log(tr!("Spielfenster auf den virtuellen Bildschirm verschoben.", "Moved the game window to the virtual display."));
+                log(tr!("Fenster auf den virtuellen Bildschirm verschoben.", "Moved a window to the virtual display."));
             }
+        }
+    }
+
+    /// Virtual display with "move windows": the program's open windows go there.
+    fn move_program_windows(&mut self, exe: &str) {
+        let wants = matches!(&self.active, Some(Active { profile, kind: Kind::Virtual { .. }, .. }) if profile.virt_move_windows);
+        if !wants {
+            return;
+        }
+        let now = Instant::now();
+        for h in crate::programs::windows_of(exe) {
+            self.pending_moves.push((now + Duration::from_millis(800), h));
         }
     }
 
@@ -868,7 +925,7 @@ impl Worker {
     fn sync_standby(&mut self) {
         // Screenshot/test copies must never add a display to the real PC.
         let test_copy = std::env::var_os("SPSC_PAGE").is_some();
-        let want = self.cfg.standby_virtual && !test_copy;
+        let want = self.cfg.standby_virtual && !test_copy && !self.paused;
         if self.standby_in_use() {
             return;
         }
@@ -1125,13 +1182,16 @@ fn viewer_host(host_device: &str, virtual_device: &str) -> Option<RECT> {
 }
 
 /// Adds a Parsec virtual display and waits until Windows shows it.
+/// With every monitor off, Windows keeps the desktop on an output without a
+/// monitor (shown as "Unknown display"). The new Parsec display can take over
+/// exactly that output, so an output only counts as taken if it has a monitor.
 fn add_parsec_display(layout: &[DisplayInfo]) -> Result<(ParsecVdd, u32, DisplayInfo), String> {
     let v = ParsecVdd::open()?;
     let idx = v.add_display()?;
     let found = wait_for(Duration::from_secs(8), || {
         display::list_displays(true)
             .into_iter()
-            .find(|d| d.is_parsec() && !d.monitor_id.is_empty() && !layout.iter().any(|l| l.device == d.device))
+            .find(|d| d.is_parsec() && !d.monitor_id.is_empty() && !layout.iter().any(|l| l.device == d.device && !l.monitor_id.is_empty()))
     });
     match found {
         Some(d) => Ok((v, idx, d)),

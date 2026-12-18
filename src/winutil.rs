@@ -140,20 +140,47 @@ pub fn hotkey_text() -> &'static str {
     tr!("Strg + Alt + Umschalt + V", "Ctrl + Alt + Shift + V")
 }
 
-/// Registers Ctrl+Alt+Shift+V and sends `msg` through `tx` on every press.
-pub fn spawn_hotkey_thread<T: Send + Clone + 'static>(tx: Sender<T>, msg: T) {
+pub fn emergency_hotkey_text() -> &'static str {
+    tr!("Strg + Alt + Umschalt + R", "Ctrl + Alt + Shift + R")
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Hotkey {
+    /// Ctrl+Alt+Shift+V: active window to the virtual display
+    MoveWindow,
+    /// Ctrl+Alt+Shift+R: undo everything and pause
+    Emergency,
+}
+
+/// Registers the shortcuts (Ctrl+Alt+Shift+R always, Ctrl+Alt+Shift+V if
+/// `move_window`) and sends each press through `tx`.
+pub fn spawn_hotkey_thread(tx: Sender<Hotkey>, move_window: bool) {
+    const ID_MOVE: i32 = 1;
+    const ID_EMERGENCY: i32 = 2;
     let _ = thread::Builder::new().name("hotkey".into()).spawn(move || unsafe {
-        if RegisterHotKey(null_mut(), 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 0x56) == 0 {
+        let mods = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
+        if move_window && RegisterHotKey(null_mut(), ID_MOVE, mods, 0x56) == 0 {
             crate::logger::log(trf!("Tastenkürzel {} konnte nicht registriert werden (schon belegt?).", "Couldn't register the shortcut {} (already in use?).", hotkey_text()));
-            return;
+        }
+        if RegisterHotKey(null_mut(), ID_EMERGENCY, mods, 0x52) == 0 {
+            crate::logger::log(trf!("Not-Aus {} konnte nicht registriert werden (schon belegt?).", "Couldn't register the emergency stop {} (already in use?).", emergency_hotkey_text()));
         }
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
-            if m.message == WM_HOTKEY && tx.send(msg.clone()).is_err() {
+            if m.message != WM_HOTKEY {
+                continue;
+            }
+            let key = match m.wParam as i32 {
+                ID_MOVE => Hotkey::MoveWindow,
+                ID_EMERGENCY => Hotkey::Emergency,
+                _ => continue,
+            };
+            if tx.send(key).is_err() {
                 break;
             }
         }
-        UnregisterHotKey(null_mut(), 1);
+        UnregisterHotKey(null_mut(), ID_MOVE);
+        UnregisterHotKey(null_mut(), ID_EMERGENCY);
     });
 }
 

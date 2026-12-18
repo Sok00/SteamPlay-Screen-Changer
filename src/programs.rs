@@ -108,6 +108,39 @@ pub fn windowed() -> Vec<String> {
     names
 }
 
+/// Visible main windows of every running process with this .exe name.
+pub fn windows_of(exe: &str) -> Vec<isize> {
+    let mut pids: BTreeSet<u32> = BTreeSet::new();
+    let _ = for_each_process(|pid, name| {
+        if name.eq_ignore_ascii_case(exe.trim()) {
+            pids.insert(pid);
+        }
+    });
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    struct Ctx {
+        pids: BTreeSet<u32>,
+        out: Vec<isize>,
+    }
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: isize) -> BOOL {
+        const GW_OWNER: u32 = 4;
+        let ctx = unsafe { &mut *(lparam as *mut Ctx) };
+        let shown = unsafe { IsWindowVisible(hwnd) != 0 && GetWindow(hwnd, GW_OWNER).is_null() && GetWindowTextLengthW(hwnd) > 0 };
+        if shown {
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            if ctx.pids.contains(&pid) {
+                ctx.out.push(hwnd as isize);
+            }
+        }
+        1
+    }
+    let mut ctx = Ctx { pids, out: Vec::new() };
+    unsafe { EnumWindows(collect, &mut ctx as *mut _ as isize) };
+    ctx.out
+}
+
 fn for_each_process(mut f: impl FnMut(u32, String)) -> Option<()> {
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
