@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="56" viewBox="0 0 300 56">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2f8cff"/><stop offset="1" stop-color="#1668e3"/></linearGradient></defs>
+  <rect x="0.5" y="0.5" width="299" height="55" rx="12" fill="url(#g)" stroke="#0f56c2"/>
+  <g fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M36 15v17M28 25l8 8 8-8M26 40h20"/>
+  </g>
+  <text x="64" y="27" font-family="Segoe UI, -apple-system, Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#fff">Für Windows herunterladen</text>
+  <text x="64" y="44" font-family="Segoe UI, -apple-system, Helvetica, Arial, sans-serif" font-size="12.5" fill="#dbe9ff">Neueste Version · Setup oder Portable</text>
+</svg>

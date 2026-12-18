@@ -17,6 +17,10 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/Sok00/SteamPlay-Screen-Changer/releases/latest"><img src="docs/download-de.svg" width="300" alt="Für Windows herunterladen (neueste Version)"></a>
+</p>
+
+<p align="center">
   <a href="README.md">English</a> · <b>Deutsch</b> · <a href="https://sok00.github.io/SteamPlay-Screen-Changer/de.html">Webseite</a>
 </p>
 
