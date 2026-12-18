@@ -91,6 +91,8 @@ fn main() -> eframe::Result<()> {
             .with_title(winutil::APP_TITLE)
             .with_inner_size(initial_window_size())
             .with_min_inner_size([860.0, 560.0])
+            // Start in the tray: eframe (patched) then keeps the window hidden.
+            .with_visible(!start_hidden)
             .with_icon(egui::IconData { rgba: icon_px, width: size, height: size }),
         // Open in the middle of the screen so the larger window doesn't hang off the bottom.
         centered: true,
@@ -100,7 +102,7 @@ fn main() -> eframe::Result<()> {
     let result = eframe::run_native(
         winutil::APP_TITLE,
         options,
-        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, cfg, shared, tx_ui, updates, start_hidden)))),
+        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, cfg, shared, tx_ui, updates)))),
     );
     // If the UI ends unexpectedly, still restore cleanly.
     ui::exit_app(&tx);

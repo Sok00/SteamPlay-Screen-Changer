@@ -1,0 +1,29 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: Sok00.SteamPlayScreenChanger
+PackageVersion: 0.1.4
+PackageLocale: en-US
+Publisher: Sok00
+PublisherUrl: https://github.com/Sok00
+PublisherSupportUrl: https://github.com/Sok00/SteamPlay-Screen-Changer/issues
+PackageName: SteamPlay Screen Changer
+PackageUrl: https://sok00.github.io/SteamPlay-Screen-Changer/
+License: GPL-3.0-or-later
+LicenseUrl: https://github.com/Sok00/SteamPlay-Screen-Changer/blob/main/LICENSE
+ShortDescription: Automatic resolution switching for Steam Remote Play and Steam Deck.
+Description: |-
+  Changes your PC's display resolution automatically while Steam Remote Play streams to a Steam Deck, laptop or TV, and restores your normal resolution when the stream ends.
+  Profiles per device and per game, a "match device" mode that follows a docked Steam Deck, and an optional virtual display mode that leaves your monitor unchanged.
+  Reads Steam's log files only; no injection, no telemetry. Beta.
+Moniker: steamplay-screen-changer
+Tags:
+- steam
+- steam-deck
+- remote-play
+- streaming
+- resolution
+- display
+- virtual-display
+- gaming
+ReleaseNotesUrl: https://github.com/Sok00/SteamPlay-Screen-Changer/releases/tag/v0.1.4
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

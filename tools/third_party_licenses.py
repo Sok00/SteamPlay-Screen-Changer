@@ -30,13 +30,17 @@ def shipped_crates():
         pkg, lic = line.split('|', 1)
         parts = pkg.split()
         name, version = parts[0], parts[1].lstrip('v')
-        if len(parts) > 2 and not parts[2].startswith('(registry'):
+        vendored = os.path.join(ROOT, 'vendor', name) in pkg
+        if len(parts) > 2 and not parts[2].startswith('(registry') and not vendored:
             continue  # this project itself
         crates[(name, version)] = lic
     return dict(sorted(crates.items()))
 
 
 def registry_dir(name, version):
+    vendored = os.path.join(ROOT, 'vendor', name)
+    if os.path.isfile(os.path.join(vendored, 'Cargo.toml')):
+        return vendored
     home = os.environ.get('CARGO_HOME', os.path.join(os.path.expanduser('~'), '.cargo'))
     hits = glob.glob(os.path.join(home, 'registry', 'src', '*', f'{name}-{version}'))
     return hits[0] if hits else None

@@ -6,6 +6,7 @@
 
 use crate::ffi::*;
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 /// Longest file name Windows allows.
 const MAX_NAME: usize = 255;
@@ -20,8 +21,57 @@ pub fn valid_exe_name(s: &str) -> bool {
         && !s.chars().any(|c| c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
 }
 
+/// Re-reads all names at least this often, in case Windows reused a process id.
+const FULL_SCAN_EVERY: Duration = Duration::from_secs(30);
+
+/// Cheap repeated lookup of running programs. Listing process ids costs about
+/// 30 µs, reading every name about 7 ms, so names are only read again when the
+/// set of ids changed (a process started or quit) or the last full read is old.
+#[derive(Default)]
+pub struct Scanner {
+    pids: Vec<u32>,
+    names: BTreeSet<String>,
+    full_at: Option<Instant>,
+}
+
+impl Scanner {
+    /// Lowercase file name of every running process, `None` if Windows won't say.
+    pub fn running(&mut self) -> Option<&BTreeSet<String>> {
+        let pids = process_ids()?;
+        let fresh = self.full_at.is_some_and(|t| t.elapsed() < FULL_SCAN_EVERY);
+        if !(fresh && pids == self.pids) {
+            self.names = all_names()?;
+            self.pids = pids;
+            self.full_at = Some(Instant::now());
+        }
+        Some(&self.names)
+    }
+}
+
+/// Sorted ids of all running processes.
+fn process_ids() -> Option<Vec<u32>> {
+    let mut buf = vec![0u32; 1024];
+    loop {
+        let size = (buf.len() * 4) as u32;
+        let mut needed = 0u32;
+        if unsafe { K32EnumProcesses(buf.as_mut_ptr(), size, &mut needed) } == 0 {
+            return None;
+        }
+        // A full buffer may mean there are more: try again with a larger one.
+        if needed < size {
+            buf.truncate(needed as usize / 4);
+            buf.sort_unstable();
+            return Some(buf);
+        }
+        if buf.len() >= 1 << 20 {
+            return None;
+        }
+        buf.resize(buf.len() * 4, 0);
+    }
+}
+
 /// Lowercase file name of every running process, `None` if Windows won't say.
-pub fn running() -> Option<BTreeSet<String>> {
+fn all_names() -> Option<BTreeSet<String>> {
     let mut out = BTreeSet::new();
     for_each_process(|_, name| {
         out.insert(name.to_lowercase());
@@ -84,6 +134,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scanner_sees_this_process() {
+        let me = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().to_lowercase();
+        let mut s = Scanner::default();
+        assert!(s.running().unwrap().contains(&me));
+        // Second call without changes reuses the names.
+        let at = s.full_at;
+        let _ = s.running().unwrap();
+        assert!(s.full_at == at || s.pids != process_ids().unwrap());
+        assert!(process_ids().unwrap().contains(&std::process::id()));
+    }
+
+    #[test]
     fn exe_names() {
         for ok in ["obs64.exe", "Discord.EXE", "my game.exe", "a.b-c_d.exe"] {
             assert!(valid_exe_name(ok), "{ok}");
@@ -97,6 +159,6 @@ mod tests {
     #[test]
     fn this_process_is_found() {
         let me = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().to_lowercase();
-        assert!(running().unwrap().contains(&me));
+        assert!(all_names().unwrap().contains(&me));
     }
 }

@@ -125,8 +125,6 @@ pub struct App {
     displays: Vec<DisplayInfo>,
     displays_at: Instant,
     modes: HashMap<String, Vec<Mode>>,
-    first_frame: bool,
-    start_hidden: bool,
     autostart: bool,
     /// Version we were updated from (notice after an update; cleared when dismissed)
     updated_from: Option<String>,
@@ -1033,6 +1031,9 @@ fn nav_item(ui: &mut Ui, selected: bool, g: Glyph, tile: Color32, title: &str, s
 
 /// Status dot: colour changes fade over, and while something is applied (stream or
 /// test) a ring pulses out of it.
+/// How long the status dot pulses after a profile was applied (five rounds).
+const PULSE_SECONDS: f64 = 8.0;
+
 fn status_dot(ui: &Ui, c: Pos2, color: Color32, pulsing: bool) {
     let id = egui::Id::new("status-dot");
     let now = ui.input(|i| i.time);
@@ -1045,8 +1046,15 @@ fn status_dot(ui: &Ui, c: Pos2, color: Color32, pulsing: bool) {
     if k < 1.0 {
         ui.ctx().request_repaint();
     }
-    if pulsing && winutil::main_visible() {
-        let phase = ((now % 1.6) / 1.6) as f32;
+    // The ring pulses for a few rounds after the state turns on, then the dot stays
+    // still: every animation frame redraws the whole window.
+    let pulse_id = egui::Id::new("status-dot-pulse");
+    let since = if pulsing { ui.data_mut(|d| *d.get_temp_mut_or_insert_with(pulse_id, || now)) } else {
+        ui.data_mut(|d| d.remove::<f64>(pulse_id));
+        now
+    };
+    if pulsing && now - since < PULSE_SECONDS && winutil::main_visible() {
+        let phase = (((now - since) % 1.6) / 1.6) as f32;
         let ring = 4.0 + 7.0 * ease_out(phase);
         ui.painter().circle_stroke(c, ring, Stroke::new(1.5_f32, col.gamma_multiply(0.6 * (1.0 - phase))));
         ui.ctx().request_repaint_after(Duration::from_millis(33));
@@ -1261,7 +1269,7 @@ fn modes_for(cache: &mut HashMap<String, Vec<Mode>>, device: &str) -> Vec<Mode> 
 // --- App ------------------------------------------------------------------------
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, cfg: Config, shared: Shared, tx: Sender<Command>, updates: Updater, start_hidden: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, cfg: Config, shared: Shared, tx: Sender<Command>, updates: Updater) -> Self {
         let ctx = cc.egui_ctx.clone();
         let rp = ctx.clone();
         crate::logger::set_repaint(Box::new(move || rp.request_repaint()));
@@ -1307,8 +1315,6 @@ impl App {
             displays: display::list_displays(true),
             displays_at: Instant::now(),
             modes: HashMap::new(),
-            first_frame: true,
-            start_hidden,
             autostart: config::autostart_enabled(),
             adding_device: false,
             focus_new_name: false,
@@ -2182,7 +2188,6 @@ impl App {
                 if button(ui, tr!("Nach unten", "Move down"), Btn::Link, idx + 1 < self.cfg.programs.len()).clicked() {
                     self.cfg.programs.swap(idx, idx + 1);
                     self.sel = Sel::Program(idx + 1);
-                    return;
                 }
             });
             if self.sel != Sel::Program(idx) {
@@ -2701,7 +2706,7 @@ impl App {
         }
         self.home_group(ui);
         self.programs_group(ui);
-        self.updates_group(ui, &st);
+        self.updates_group(ui, st);
         self.notifications_group(ui);
         group(ui, Some(tr!("Vorschau des virtuellen Bildschirms", "Virtual display preview")), |ui| {
             row(ui, true, tr!("Bildrate der Vorschau", "Preview frame rate"), Some(tr!("Nur für das Vorschaufenster: Mehr ist flüssiger, kostet aber Leistung. Auf den Stream hat das keinen Einfluss.", "Preview window only: higher is smoother but costs performance. It doesn't affect the stream.")), |ui| {
@@ -3192,12 +3197,6 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         track_keyboard_nav(ctx);
-        if self.first_frame {
-            self.first_frame = false;
-            if self.start_hidden {
-                winutil::hide_main();
-            }
-        }
         // Close = hide to the tray
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -3294,8 +3293,5 @@ impl eframe::App for App {
         });
         self.sync_config(&st);
 
-        if st.applied.is_some() || st.stream_active {
-            ctx.request_repaint_after(Duration::from_millis(500));
-        }
     }
 }

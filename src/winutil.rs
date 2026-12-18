@@ -16,13 +16,33 @@ pub fn main_hwnd() -> HWND {
     if h != 0 {
         return h as HWND;
     }
-    let found = find_main_window();
+    let found = own_main_window();
     if !found.is_null() {
         MAIN_HWND.store(found as isize, Ordering::Relaxed);
     }
     found
 }
 
+/// This process's main window. A test copy or another program may have a window
+/// with the same title, so the owner is checked too.
+fn own_main_window() -> HWND {
+    let title = wide(APP_TITLE);
+    let me = unsafe { GetCurrentProcessId() };
+    let mut h: HWND = null_mut();
+    loop {
+        h = unsafe { FindWindowExW(null_mut(), h, std::ptr::null(), title.as_ptr()) };
+        if h.is_null() {
+            return h;
+        }
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, &mut pid) };
+        if pid == me {
+            return h;
+        }
+    }
+}
+
+/// The main window of a running copy (used by a second start to show it).
 pub fn find_main_window() -> HWND {
     unsafe { FindWindowW(std::ptr::null(), wide(APP_TITLE).as_ptr()) }
 }
@@ -50,6 +70,15 @@ pub fn hide_main() {
         unsafe {
             ShowWindow(h, SW_HIDE);
         }
+    }
+}
+
+/// Hands the process's memory pages back to Windows (they stay reserved and come
+/// back on use). Most of them belong to the graphics driver, which the window
+/// needs only while it is shown.
+pub fn trim_memory() {
+    unsafe {
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 

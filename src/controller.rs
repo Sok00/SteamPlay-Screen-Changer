@@ -33,7 +33,7 @@ pub enum Command {
     ExitKeep(Sender<()>),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppliedInfo {
     pub summary: String,
     /// Key of the applied profile ("dev:…" / "game:…")
@@ -45,7 +45,7 @@ pub struct AppliedInfo {
     pub program: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
     pub steam_dir: Option<String>,
     pub stream_active: bool,
@@ -96,6 +96,13 @@ struct Active {
     kind: Kind,
 }
 
+impl Active {
+    /// Key, start time and program are filled in by the caller once it worked.
+    fn new(profile: &Profile, for_device: Option<String>, summary: String, kind: Kind) -> Self {
+        Active { profile: profile.clone(), key: String::new(), since: String::new(), for_device, program: None, summary, kind }
+    }
+}
+
 struct Worker {
     cfg: Config,
     shared: Shared,
@@ -111,6 +118,7 @@ struct Worker {
     /// Watched programs that run now: lowercase .exe name → order first seen
     running: HashMap<String, u64>,
     seen_counter: u64,
+    scanner: crate::programs::Scanner,
     /// Don't apply this profile again on its own (it failed, or was undone by hand)
     /// until something else is wanted
     hold_key: Option<String>,
@@ -153,6 +161,7 @@ pub fn spawn(cfg: Config, shared: Shared) -> Sender<Command> {
             stream: None,
             running: HashMap::new(),
             seen_counter: 0,
+            scanner: Default::default(),
             hold_key: None,
         };
         worker.run(rx);
@@ -184,8 +193,16 @@ impl Worker {
         let mut first = true;
         let mut last_poll = Instant::now() - Duration::from_secs(5);
         let mut last_parsec_check = Instant::now();
+        // When the window went to the tray, and whether memory was handed back since.
+        let mut hidden_since: Option<Instant> = None;
+        let mut trimmed = false;
         loop {
-            match rx.recv_timeout(Duration::from_millis(200)) {
+            // Sleep until the next thing is due: the 1 s poll, a window move or the end of a test.
+            let mut next = last_poll + Duration::from_secs(1);
+            for t in self.pending_moves.iter().map(|(t, _)| *t).chain(self.test_until) {
+                next = next.min(t);
+            }
+            match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
                 Ok(cmd) => {
                     if !self.handle(cmd) {
                         break;
@@ -207,7 +224,16 @@ impl Worker {
                 }
                 self.scan_programs();
                 self.reconcile();
-                if last_parsec_check.elapsed() > Duration::from_secs(5) {
+                let visible = winutil::main_visible();
+                if visible {
+                    hidden_since = None;
+                    trimmed = false;
+                } else if !trimmed && hidden_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(5) {
+                    winutil::trim_memory();
+                    trimmed = true;
+                }
+                // Only the window shows whether the driver is installed.
+                if visible && last_parsec_check.elapsed() > Duration::from_secs(5) {
                     last_parsec_check = Instant::now();
                     self.parsec_installed = parsec::is_installed();
                 }
@@ -225,9 +251,12 @@ impl Worker {
         }
     }
 
+    /// Copies the state to the UI and wakes it only when something changed, so an
+    /// idle app doesn't redraw its window every second.
     fn publish(&self) {
-        {
+        let changed = {
             let mut s = self.shared.lock().unwrap();
+            let before = s.clone();
             s.steam_dir = self.watcher.dir.as_ref().map(|d| d.display().to_string());
             s.stream_active = self.watcher.active;
             s.stream_device = self.watcher.device.clone();
@@ -235,9 +264,11 @@ impl Worker {
             s.stream_game = self.watcher.game.as_ref().map(|g| g.name.clone());
             s.client_output = self.watcher.client_output;
             s.last_outputs = self.watcher.last_outputs.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            s.last_outputs.sort();
             s.recent_games = self.watcher.recent_games.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
             s.paused = self.paused;
             s.programs_running = self.running.keys().cloned().collect();
+            s.programs_running.sort();
             s.known_devices = self.watcher.known_devices.iter().cloned().collect();
             s.parsec_installed = self.parsec_installed;
             s.last_error = self.last_error.clone();
@@ -254,8 +285,11 @@ impl Worker {
                 self.active.as_ref().map(|a| &a.kind),
                 Some(Kind::Virtual { viewer: Some(v), .. }) if v.is_open()
             );
+            *s != before
+        };
+        if changed {
+            crate::logger::repaint();
         }
-        crate::logger::repaint();
     }
 
     /// Returns `false` when the app should quit.
@@ -377,7 +411,7 @@ impl Worker {
             self.running.clear();
             return;
         }
-        let Some(now) = crate::programs::running() else { return };
+        let Some(now) = self.scanner.running().cloned() else { return };
         let watched: Vec<String> = self.cfg.programs.iter().map(|p| p.device.trim().to_lowercase()).collect();
         let gone: Vec<String> = self.running.keys().filter(|n| !now.contains(*n)).cloned().collect();
         self.running.retain(|name, _| now.contains(name) && watched.contains(name));
@@ -599,15 +633,7 @@ impl Worker {
         }
         let summary = trf!("{} auf {}", "{} on {}", mode, d.monitor_name);
         log(trf!("Auflösung geändert: {summary} (vorher {} × {} @ {} Hz).", "Resolution changed: {summary} (was {} × {} @ {} Hz).", d.width, d.height, d.hz));
-        self.active = Some(Active {
-            profile: p.clone(),
-            key: String::new(),
-            since: String::new(),
-            for_device,
-            program: None,
-            summary,
-            kind: Kind::Resolution { device: d.device.clone(), monitor_name: d.monitor_name.clone() },
-        });
+        self.active = Some(Active::new(p, for_device, summary, Kind::Resolution { device: d.device.clone(), monitor_name: d.monitor_name.clone() }));
         Ok(())
     }
 
@@ -701,15 +727,7 @@ impl Worker {
             if p.virt_primary { tr!(" (Hauptbildschirm)", " (main display)") } else { "" }
         );
         log(trf!("{summary} aktiv ({}).", "{summary} active ({}).", info.short_device()));
-        self.active = Some(Active {
-            profile: p.clone(),
-            key: String::new(),
-            since: String::new(),
-            for_device,
-            program: None,
-            summary,
-            kind: Kind::Virtual { vdd, device: vdev.device.clone(), bounds, host_device, viewer: None },
-        });
+        self.active = Some(Active::new(p, for_device, summary, Kind::Virtual { vdd, device: vdev.device.clone(), bounds, host_device, viewer: None }));
         if p.virt_viewer {
             self.open_viewer();
         }

@@ -39,7 +39,7 @@ crossbeam-utils 0.8.23                        MIT OR Apache-2.0   [texts: 954f33
 cursor-icon 1.2.0                             MIT OR Apache-2.0 OR Zlib   [texts: 756c9f923fd9, 0e4063eaaed0, 3d51f0acff0e]
 dpi 0.1.2                                     Apache-2.0 AND MIT   [texts: 6dc0e068dcf3, e07664cb9e31]
 ecolor 0.31.1                                 MIT OR Apache-2.0   [texts: 88285577ab6e, 1bc86297d032]
-eframe 0.31.1                                 MIT OR Apache-2.0   [texts: 714b757faf93, 1bc86297d032]
+eframe 0.31.1                                 MIT OR Apache-2.0   [texts: 1bc86297d032, d0ab8f7832df]
 egui 0.31.1                                   MIT OR Apache-2.0   [texts: 714b757faf93, 1bc86297d032]
 egui-winit 0.31.1                             MIT OR Apache-2.0   [texts: 714b757faf93, 1bc86297d032]
 egui_glow 0.31.1                              MIT OR Apache-2.0   [texts: 714b757faf93, 1bc86297d032]
@@ -2358,8 +2358,35 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
+[d0ab8f7832df] LICENSE-MIT
+Used by: eframe 0.31.1
+==============================================================================
+
+MIT License
+
+Copyright (c) 2018-2021 Emil Ernerfeldt <emil.ernerfeldt@gmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
 [714b757faf93] LICENSE-MIT (standard text)
-Used by: eframe 0.31.1, egui 0.31.1, egui-winit 0.31.1, egui_glow 0.31.1, emath 0.31.1, epaint 0.31.1, epaint_default_fonts 0.31.1
+Used by: egui 0.31.1, egui-winit 0.31.1, egui_glow 0.31.1, emath 0.31.1, epaint 0.31.1, epaint_default_fonts 0.31.1
 ==============================================================================
 
 MIT License
