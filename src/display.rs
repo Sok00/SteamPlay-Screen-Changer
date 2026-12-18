@@ -385,8 +385,12 @@ mod tests {
         assert_eq!((primary.x, primary.y), (0, 0));
         let modes = list_modes(&primary.device);
         let cur = Mode { width: primary.width, height: primary.height, hz: primary.hz };
-        assert!(modes.contains(&cur), "aktueller Modus {cur} fehlt in der Modusliste");
-        assert_eq!(best_mode(&primary.device, cur), Some(cur));
+        // A virtual display (e.g. Parsec VDD while the monitor is off) may run a
+        // mode it doesn't list, so the mode check only applies to real monitors.
+        if !primary.is_parsec() {
+            assert!(modes.contains(&cur), "current mode {cur} is missing from the mode list");
+            assert_eq!(best_mode(&primary.device, cur), Some(cur));
+        }
         println!("{} | {} Modi | aktuell {cur}", primary.label(), modes.len());
     }
 }

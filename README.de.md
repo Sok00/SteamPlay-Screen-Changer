@@ -93,6 +93,10 @@ Optionen pro Profil:
 - **Vorschaufenster beim Stream öffnen**: zeigt den virtuellen Bildschirm in einem Fenster auf deinem echten Monitor. Fährst du mit der Maus darüber, erscheinen „Im Vordergrund“, „50 %“ und „100 %“. Rechtsklick oder Doppelklick schaltet „Im Vordergrund“ ebenfalls um. Die Bildrate der Vorschau unter Einstellungen gilt nur für dieses Fenster, nicht für den Stream.
 - **Strg + Alt + Umschalt + V** schiebt das aktive Fenster auf den virtuellen Bildschirm.
 
+**Bereithalten (Einstellungen → Virtueller Bildschirm → „Beim Start anlegen“)**, standardmäßig aus: Das Programm legt beim Start einen virtuellen Bildschirm mit Parsec VDD an und entfernt ihn beim Beenden. Profile mit der Quelle Parsec nutzen dann diesen Bildschirm, statt erst beim Stream einen anzulegen. Das hilft bei Spielen, die Steam kurz vor der Streamerkennung startet: Sie finden den virtuellen Bildschirm schon vor. Mit „Hauptbildschirm, wenn der Monitor aus ist“ (standardmäßig an) wird der virtuelle Bildschirm etwa 4 Sekunden nach dem Ausschalten deines Monitors zum Hauptbildschirm, Spiele starten also gleich dort. Schaltest du den Monitor ein, bekommt er seine Rolle zurück. Maus und neue Fenster können auf den unsichtbaren Bildschirm wandern, die Vorschau zeigt, was dort ist.
+
+Sobald es einen virtuellen Bildschirm gibt, öffnet und schließt der Knopf **Vorschau** in der Statuskarte (oben links) das Vorschaufenster, mit oder ohne Stream.
+
 <p align="center">
   <img src="docs/screenshots/device2-de.png" width="760" alt="Geräteprofil im Modus „Virtueller Bildschirm“">
 </p>
@@ -167,6 +171,30 @@ Ja. Mit „Wie das Gerät“ folgt der PC dem, was das Gerät ausgibt: 1280 × 8
 <summary><b>Kann ich in einer anderen Auflösung streamen, ohne meinen Monitor umzustellen?</b></summary>
 
 Ja, mit dem Modus „Virtueller Bildschirm“. Er fügt einen Bildschirm hinzu, den es nur im Computer gibt (mit dem kostenlosen Treiber Parsec VDD, einem anderen virtuellen Treiber oder einem HDMI-Dummy-Stecker). Spiele öffnen dort und werden gestreamt, dein Monitor bleibt, wie er ist, und ein Vorschaufenster zeigt den Stream.
+</details>
+
+<details>
+<summary><b>Virtueller Bildschirm: Warum ist der Stream schwarz, sobald das Spiel die 3D-Welt lädt?</b></summary>
+
+Meist läuft das Spiel im exklusiven Vollbild. Steam startet es kurz bevor der Stream erkannt wird, also öffnet es auf deinem echten Monitor, bevor es den virtuellen Bildschirm gibt. Das Programm verschiebt das Fenster danach, aber das Spiel zeichnet weiter für den alten Bildschirm, und sobald es die 3D-Welt lädt, bleibt der Stream schwarz. Stell im Spiel „Randloses Fenster“ ein (manchmal „Vollbild im Fenster“). Oder schalte unter Einstellungen → Virtueller Bildschirm „Beim Start anlegen“ ein (ab 0.1.5): Dann gibt es den Bildschirm schon, bevor das Spiel startet, und bei ausgeschaltetem Monitor ist er Hauptbildschirm. Oder starte erst den Stream, etwa den Desktop oder Big Picture, und dann das Spiel.
+</details>
+
+<details>
+<summary><b>Virtueller Bildschirm: Warum wechselt mein echter Monitor trotzdem die Auflösung?</b></summary>
+
+Das macht das Spiel, nicht dieses Programm. Im exklusiven Vollbild stellt ein Spiel die Auflösung des Bildschirms um, auf dem es startet, und das ist dein Monitor, wenn es den virtuellen Bildschirm noch nicht gab. Die Windows-Taste holt die alte Auflösung zurück, weil das Spiel dann den Vollbildmodus verlässt. Abhilfe wie oben: „Randloses Fenster“ im Spiel oder das Spiel erst nach dem Streamstart starten. Im Protokoll siehst du, dass das Programm deinen Monitor nicht angefasst hat.
+</details>
+
+<details>
+<summary><b>Warum sehe ich das Vorschaufenster nicht?</b></summary>
+
+Ist dein Monitor beim Streamstart ausgeschaltet, meldet Windows ihn nicht, und die Vorschau öffnet zuerst auf dem virtuellen Bildschirm. Ab Version 0.1.5 wandert sie auf den Monitor, sobald er wieder an ist. Sonst prüfe, ob im Profil „Vorschaufenster beim Stream öffnen“ an ist, oder öffne sie über das Tray-Menü.
+</details>
+
+<details>
+<summary><b>Warum gibt es zwei virtuelle Bildschirme?</b></summary>
+
+Den zweiten legt meist ein anderes Programm an, zum Beispiel „ParsecVDisplay“ oder Parsec selbst. SteamPlay Screen Changer braucht nur den Treiber Parsec VDD und legt seinen Bildschirm selbst an und entfernt ihn wieder. Beende das andere Programm, wenn du es nicht brauchst, sonst verschiebt sein Bildschirm die Anordnung.
 </details>
 
 <details>

@@ -8,7 +8,7 @@
 use crate::ffi::*;
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,10 @@ pub struct Viewer {
     thread_id: u32,
     handle: Option<thread::JoinHandle<()>>,
     alive: std::sync::Arc<AtomicU32>,
+    /// The preview window, 0 until it exists
+    hwnd: std::sync::Arc<AtomicIsize>,
+    /// The screen area it shows
+    src: RECT,
 }
 
 impl Viewer {
@@ -55,13 +59,26 @@ impl Viewer {
     pub fn open(src: RECT, host: RECT, fps: u32) -> Viewer {
         let alive = std::sync::Arc::new(AtomicU32::new(0));
         let alive2 = alive.clone();
+        let hwnd = std::sync::Arc::new(AtomicIsize::new(0));
+        let hwnd2 = hwnd.clone();
         let (tx, rx) = std::sync::mpsc::channel::<u32>();
         let handle = thread::Builder::new()
             .name("viewer".into())
-            .spawn(move || unsafe { run(src, host, fps, tx, alive2) })
+            .spawn(move || unsafe { run(src, host, fps, tx, alive2, hwnd2) })
             .ok();
         let thread_id = rx.recv().unwrap_or(0);
-        Viewer { thread_id, handle, alive }
+        Viewer { thread_id, handle, alive, hwnd, src }
+    }
+
+    /// The screen area the preview shows.
+    pub fn src(&self) -> RECT {
+        self.src
+    }
+
+    /// The preview window while it is open.
+    pub fn hwnd(&self) -> Option<HWND> {
+        let h = self.hwnd.load(Ordering::Relaxed);
+        (self.is_open() && h != 0).then_some(h as HWND)
     }
 
     pub fn is_open(&self) -> bool {
@@ -90,7 +107,7 @@ impl Drop for Viewer {
     }
 }
 
-unsafe fn run(src: RECT, host: RECT, fps: u32, tx: std::sync::mpsc::Sender<u32>, alive: std::sync::Arc<AtomicU32>) {
+unsafe fn run(src: RECT, host: RECT, fps: u32, tx: std::sync::mpsc::Sender<u32>, alive: std::sync::Arc<AtomicU32>, hwnd_out: std::sync::Arc<AtomicIsize>) {
     let _ = tx.send(GetCurrentThreadId());
     let hinst = GetModuleHandleW(null());
     let class = wide(CLASS);
@@ -157,6 +174,7 @@ unsafe fn run(src: RECT, host: RECT, fps: u32, tx: std::sync::mpsc::Sender<u32>,
     if hwnd.is_null() {
         return;
     }
+    hwnd_out.store(hwnd as isize, Ordering::Relaxed);
     alive.store(1, Ordering::Relaxed);
     SetTimer(hwnd, TIMER_ID, 1000 / fps.clamp(5, 60), null());
 

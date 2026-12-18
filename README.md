@@ -93,6 +93,10 @@ Options per profile:
 - **Open preview while streaming**: shows the virtual display in a window on your real monitor. Hover it for "On top", "50 %" and "100 %"; right-click or double-click also toggles "On top". The preview frame rate in Settings only affects this window, not the stream.
 - **Ctrl + Alt + Shift + V** moves the active window to the virtual display.
 
+**Keep it ready (Settings → Virtual display → "Add on startup")**, off by default: the app adds a Parsec virtual display when it starts and removes it when it quits. Profiles with the Parsec source then use this display instead of adding one when the stream starts. That helps with games Steam starts a moment before the stream is detected: they already find the virtual display. With "Main display while the monitor is off" (on by default) the virtual display becomes the main display about 4 seconds after you switch your monitor off, so games start right there, and your monitor gets its role back when you switch it on. The mouse and new windows can wander onto the invisible display; the preview shows what is there.
+
+Whenever a virtual display exists, the **Preview** button in the status card (top left) opens and closes the preview window, with or without a stream.
+
 <p align="center">
   <img src="docs/screenshots/device2-en.png" width="760" alt="Device profile in virtual display mode">
 </p>
@@ -167,6 +171,30 @@ Yes. With “Match device” the PC follows what the device outputs: 1280 × 800
 <summary><b>Can I stream at a different resolution without changing my monitor?</b></summary>
 
 Yes, with the “Virtual display” mode. It adds a display that exists only inside the PC (with the free Parsec VDD driver, another virtual display driver or an HDMI dummy plug). Games open there and are streamed, your real monitor stays as it is, and a preview window shows the stream.
+</details>
+
+<details>
+<summary><b>With a virtual display, why is the stream black once the game loads its 3D world?</b></summary>
+
+Usually the game runs in exclusive fullscreen. Steam starts it a moment before the stream is detected, so it opens on your real monitor before the virtual display exists. The app then moves the window, but the game keeps drawing for the old display, and once it loads its 3D world the stream stays black. Set the game to “Borderless window” (sometimes called “Windowed fullscreen”). Or turn on Settings → Virtual display → “Add on startup” (since 0.1.5): the display then exists before the game starts, and with your monitor switched off it is the main display. Or start the stream first, for example the desktop or Big Picture, and launch the game after that.
+</details>
+
+<details>
+<summary><b>With a virtual display, why does my real monitor still change resolution?</b></summary>
+
+That is the game, not this app. In exclusive fullscreen a game sets the resolution of the display it starts on, and that is your monitor if the virtual display didn't exist yet. Pressing the Windows key brings the old resolution back because the game leaves fullscreen. The fix is the same: “Borderless window” in the game, or start the game after the stream. The log shows that the app didn't touch your monitor.
+</details>
+
+<details>
+<summary><b>Why can't I see the preview window?</b></summary>
+
+If your monitor is switched off when the stream starts, Windows doesn't report it, so the preview opens on the virtual display first. Since version 0.1.5 it moves to your monitor as soon as the monitor is back on. Otherwise check that “Open preview while streaming” is on in the profile, or open it from the tray menu.
+</details>
+
+<details>
+<summary><b>Why are there two virtual displays?</b></summary>
+
+The second one usually comes from another program, such as “ParsecVDisplay” or Parsec itself. SteamPlay Screen Changer only needs the Parsec VDD driver and adds and removes its own display. Quit the other program if you don't need it, or its display will shift your layout.
 </details>
 
 <details>

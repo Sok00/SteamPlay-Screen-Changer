@@ -237,6 +237,13 @@ pub struct Config {
     pub first_start: u64,
     /// The one-time "buy me a coffee" question was answered
     pub coffee_asked: bool,
+    /// Keep a Parsec virtual display while the app runs (not only during streams)
+    pub standby_virtual: bool,
+    pub standby_width: u32,
+    pub standby_height: u32,
+    pub standby_hz: u32,
+    /// The standby display becomes the main display while the real monitor is off
+    pub standby_primary_when_off: bool,
 }
 
 /// Fixed resolution the monitor returns to after every stream.
@@ -291,6 +298,11 @@ impl Default for Config {
             last_version: String::new(),
             first_start: 0,
             coffee_asked: false,
+            standby_virtual: false,
+            standby_width: 1920,
+            standby_height: 1080,
+            standby_hz: 60,
+            standby_primary_when_off: true,
         }
     }
 }
@@ -525,5 +537,9 @@ mod program_tests {
         assert!(c.programs.is_empty());
         assert_eq!(c.program_priority, ProgramPriority::Steam);
         assert_eq!(c.program_order, ProgramOrder::List);
+        // The standby display is opt-in.
+        assert!(!c.standby_virtual);
+        assert_eq!((c.standby_width, c.standby_height, c.standby_hz), (1920, 1080, 60));
+        assert!(c.standby_primary_when_off);
     }
 }

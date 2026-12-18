@@ -87,7 +87,7 @@ pub fn main_visible() -> bool {
     !h.is_null() && unsafe { IsWindowVisible(h) } != 0
 }
 
-fn monitor_rect_of_window(hwnd: HWND) -> Option<RECT> {
+pub fn monitor_rect_of_window(hwnd: HWND) -> Option<RECT> {
     unsafe {
         let m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };

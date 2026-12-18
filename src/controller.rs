@@ -24,6 +24,7 @@ pub enum Command {
     Restore,
     MoveForeground,
     OpenViewer,
+    CloseViewer,
     /// Pause automatic switching (new streams are ignored)
     Pause(bool),
     /// Restore, then acknowledge through the channel
@@ -65,6 +66,12 @@ pub struct Status {
     pub known_devices: Vec<String>,
     pub parsec_installed: bool,
     pub viewer_open: bool,
+    /// A virtual display exists right now (stream or standby), so the preview can open
+    pub virtual_available: bool,
+    /// The standby virtual display, e.g. "1920 × 1080 @ 60 Hz (DISPLAY7)"
+    pub standby_info: Option<String>,
+    /// The standby display is the main display right now (monitor off)
+    pub standby_primary: bool,
     pub last_error: Option<String>,
 }
 
@@ -80,7 +87,6 @@ enum Kind {
         device: String,
         bounds: RECT,
         host_device: String,
-        viewer: Option<Viewer>,
     },
 }
 
@@ -122,6 +128,29 @@ struct Worker {
     /// Don't apply this profile again on its own (it failed, or was undone by hand)
     /// until something else is wanted
     hold_key: Option<String>,
+    /// Preview window and whether a profile opened it (then it closes with the stream)
+    viewer: Option<Viewer>,
+    viewer_auto: bool,
+    /// Virtual display kept while the app runs (setting "standby_virtual")
+    standby: Option<Standby>,
+    /// Settings (size, Hz) for which creating the standby display failed; no retry until they change
+    standby_failed: Option<(u32, u32, u32)>,
+}
+
+/// The standby virtual display.
+struct Standby {
+    vdd: ParsecVdd,
+    idx: u32,
+    device: String,
+    mode: Mode,
+    /// Last layout seen while the real monitor was on, to go back to after "monitor off"
+    on_layout: Option<Vec<DisplayInfo>>,
+    /// The standby display was made the main display because the monitor is off
+    primary: bool,
+    /// Checks in a row that saw the monitor in the other state (debounce)
+    flips: u32,
+    /// Listing the displays takes about 1 ms, so the monitor is checked every 2 s.
+    next_check: Instant,
 }
 
 /// What should be applied right now.
@@ -163,6 +192,10 @@ pub fn spawn(cfg: Config, shared: Shared) -> Sender<Command> {
             seen_counter: 0,
             scanner: Default::default(),
             hold_key: None,
+            viewer: None,
+            viewer_auto: false,
+            standby: None,
+            standby_failed: None,
         };
         worker.run(rx);
     });
@@ -189,6 +222,7 @@ impl Worker {
             None => log(tr!("Steam wurde nicht gefunden, Streams werden also nicht erkannt.", "Steam wasn't found, so streams can't be detected.")),
         }
         self.recover();
+        self.sync_standby();
         self.publish();
         let mut first = true;
         let mut last_poll = Instant::now() - Duration::from_secs(5);
@@ -212,6 +246,7 @@ impl Worker {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     self.restore();
+                    self.remove_standby();
                     break;
                 }
             }
@@ -224,6 +259,8 @@ impl Worker {
                 }
                 self.scan_programs();
                 self.reconcile();
+                self.follow_monitor();
+                self.sync_viewer();
                 let visible = winutil::main_visible();
                 if visible {
                     hidden_since = None;
@@ -281,10 +318,16 @@ impl Worker {
                 is_test: a.for_device.is_none() && a.program.is_none(),
                 program: a.program.clone(),
             });
-            s.viewer_open = matches!(
-                self.active.as_ref().map(|a| &a.kind),
-                Some(Kind::Virtual { viewer: Some(v), .. }) if v.is_open()
-            );
+            s.viewer_open = self.viewer.as_ref().is_some_and(|v| v.is_open());
+            // Without listing the displays: publish runs every second.
+            s.virtual_available = self.standby.is_some() || matches!(self.active, Some(Active { kind: Kind::Virtual { .. }, .. }));
+            s.standby_info = self.standby.as_ref().map(|sb| format!("{} ({})", sb.mode, sb.device.trim_start_matches("\\\\.\\")));
+            s.standby_primary = self.standby.as_ref().is_some_and(|sb| sb.primary);
+            // Screenshot mode never adds a display; show made-up values instead.
+            if self.cfg.standby_virtual && std::env::var_os("SPSC_PAGE").is_some() {
+                s.standby_info = Some(format!("{} (DISPLAY7)", Mode { width: self.cfg.standby_width, height: self.cfg.standby_height, hz: self.cfg.standby_hz }));
+                s.virtual_available = true;
+            }
             *s != before
         };
         if changed {
@@ -297,6 +340,7 @@ impl Worker {
         match cmd {
             Command::Config(c) => {
                 self.cfg = c;
+                self.sync_standby();
             }
             Command::Test(p) => {
                 if self.active.as_ref().is_some_and(|a| a.for_device.is_some() || a.program.is_some()) {
@@ -323,7 +367,11 @@ impl Worker {
                 self.restore();
             }
             Command::MoveForeground => self.move_foreground(),
-            Command::OpenViewer => self.open_viewer(),
+            Command::OpenViewer => {
+                self.viewer_auto = false;
+                self.open_viewer();
+            }
+            Command::CloseViewer => self.close_viewer(),
             Command::Pause(on) => {
                 self.paused = on;
                 log(if on { tr!("Pausiert.", "Paused.") } else { tr!("Pause beendet.", "Resumed.") });
@@ -332,6 +380,7 @@ impl Worker {
                 log(tr!("Programm wird beendet, die alte Anzeige kommt zurück.", "Quitting; restoring the original display."));
                 self.test_until = None;
                 self.restore();
+                self.remove_standby();
                 let _ = done.send(());
                 return false;
             }
@@ -339,6 +388,8 @@ impl Worker {
                 log(tr!("Programm wird beendet, die Anzeige bleibt, wie sie ist.", "Quitting; the display stays as it is."));
                 self.test_until = None;
                 RestoreState::clear();
+                // A Parsec display can't outlive the app (it needs the keep-alive).
+                self.remove_standby();
                 let _ = done.send(());
                 return false;
             }
@@ -494,14 +545,13 @@ impl Worker {
         }
     }
 
+    /// Monitor and work area of the virtual display (stream or standby).
     fn virtual_target(&self) -> Option<(RECT, RECT)> {
-        if let Some(Active { kind: Kind::Virtual { bounds, .. }, .. }) = &self.active {
-            let cx = bounds.left + bounds.width() / 2;
-            let cy = bounds.top + bounds.height() / 2;
-            display::work_area_at(cx, cy)
-        } else {
-            None
-        }
+        let bounds = match &self.active {
+            Some(Active { kind: Kind::Virtual { bounds, .. }, .. }) => *bounds,
+            _ => display::find_display(&self.standby.as_ref()?.device).filter(|d| d.attached)?.rect(),
+        };
+        display::work_area_at(bounds.left + bounds.width() / 2, bounds.top + bounds.height() / 2)
     }
 
     fn process_moves(&mut self) {
@@ -555,16 +605,13 @@ impl Worker {
                 let mode = display::best_mode(device, want).unwrap_or(want);
                 display::set_mode_dynamic(device, mode).map(|_| trf!("{mode} auf {monitor_name}", "{mode} on {monitor_name}"))
             }
-            Kind::Virtual { device, bounds, viewer, .. } => {
+            Kind::Virtual { device, bounds, .. } => {
                 let mode = display::best_mode(device, want).unwrap_or(want);
                 let r = display::stage(device, Some(mode), None, false).and_then(|_| display::commit());
                 if r.is_ok() {
                     thread::sleep(Duration::from_millis(500));
                     if let Some(d) = display::find_display(device) {
                         *bounds = d.rect();
-                    }
-                    if let Some(v) = viewer.take() {
-                        v.close();
                     }
                 }
                 r.map(|_| trf!("Virtueller Bildschirm {mode}", "Virtual display {mode}"))
@@ -584,10 +631,7 @@ impl Worker {
                     }
                 }
                 a.summary = summary;
-                let reopen = a.profile.mode == ProfileMode::Virtual && a.profile.virt_viewer;
-                if reopen {
-                    self.open_viewer();
-                }
+                // An open preview follows the new size on the next poll (`sync_viewer`).
             }
             Err(e) => self.fail(e),
         }
@@ -644,26 +688,15 @@ impl Worker {
 
         let mut vdd: Option<(ParsecVdd, u32)> = None;
         let vdev = match p.virt_source {
-            VirtualSource::Parsec => {
-                let v = ParsecVdd::open().inspect_err(|_| RestoreState::clear())?;
-                let idx = v.add_display().inspect_err(|_| RestoreState::clear())?;
-                let found = wait_for(Duration::from_secs(8), || {
-                    display::list_displays(true).into_iter().find(|d| {
-                        d.is_parsec() && !d.monitor_id.is_empty() && !layout.iter().any(|l| l.device == d.device)
-                    })
-                });
-                match found {
-                    Some(d) => {
-                        vdd = Some((v, idx));
-                        d
-                    }
-                    None => {
-                        let _ = v.remove_display(idx);
-                        RestoreState::clear();
-                        return Err(tr!("Der virtuelle Bildschirm ist nicht erschienen", "The virtual display didn't show up").into());
-                    }
+            VirtualSource::Parsec => match self.standby_display() {
+                // The standby display is already there: use it, and leave it in place afterwards.
+                Some(d) => d,
+                None => {
+                    let (v, idx, d) = add_parsec_display(&layout).inspect_err(|_| RestoreState::clear())?;
+                    vdd = Some((v, idx));
+                    d
                 }
-            }
+            },
             VirtualSource::Existing => {
                 let d = display::resolve_display(&p.virt_monitor_id, &p.virt_monitor_device, true).ok_or_else(|| {
                     RestoreState::clear();
@@ -690,14 +723,23 @@ impl Worker {
             log(trf!("Der virtuelle Bildschirm bietet {want} nicht an, verwende {mode}.{hint}", "The virtual display doesn't offer {want}; using {mode}.{hint}"));
         }
 
-        let others: Vec<&DisplayInfo> = layout.iter().filter(|d| d.device != vdev.device).collect();
+        // Read the displays again: a monitor switched off a moment ago is gone by now,
+        // and Windows rejects any change to it.
+        let others: Vec<DisplayInfo> = display::list_displays(false)
+            .into_iter()
+            .filter(|d| d.width > 0 && !d.device.eq_ignore_ascii_case(&vdev.device))
+            .collect();
         let right_edge = others.iter().map(|d| d.x + d.width as i32).max().unwrap_or(0);
         let result = (|| -> Result<(), String> {
             if p.virt_primary {
-                // Virtual display at (0,0) as the main display, the others to its left
+                // Virtual display at (0,0) as the main display, the others to its left.
+                // A real monitor Windows won't move (switching off right now) is skipped:
+                // the virtual display is what matters.
                 display::stage(&vdev.device, Some(mode), Some((0, 0)), true)?;
                 for d in &others {
-                    display::stage(&d.device, None, Some((d.x - right_edge, d.y)), false)?;
+                    if let Err(e) = display::stage(&d.device, None, Some((d.x - right_edge, d.y)), false) {
+                        log(trf!("{} übersprungen: {e}", "Skipped {}: {e}", d.short_device()));
+                    }
                 }
             } else {
                 display::stage(&vdev.device, Some(mode), Some((right_edge, 0)), false)?;
@@ -707,7 +749,9 @@ impl Worker {
         if let Err(e) = result {
             let _ = display::restore_layout(&layout, Some(&vdev.device));
             if let Some((v, idx)) = vdd {
-                let _ = v.remove_display(idx);
+                if let Err(e) = v.remove_display(idx) {
+                    log(trf!("Fehler beim Entfernen des virtuellen Bildschirms: {e}", "Error removing the virtual display: {e}"));
+                }
             }
             if detach_after {
                 let _ = display::stage_detach(&vdev.device).and_then(|_| display::commit());
@@ -727,33 +771,221 @@ impl Worker {
             if p.virt_primary { tr!(" (Hauptbildschirm)", " (main display)") } else { "" }
         );
         log(trf!("{summary} aktiv ({}).", "{summary} active ({}).", info.short_device()));
-        self.active = Some(Active::new(p, for_device, summary, Kind::Virtual { vdd, device: vdev.device.clone(), bounds, host_device, viewer: None }));
-        if p.virt_viewer {
+        self.active = Some(Active::new(p, for_device, summary, Kind::Virtual { vdd, device: vdev.device.clone(), bounds, host_device }));
+        if p.virt_viewer && self.viewer.is_none() {
+            self.viewer_auto = true;
             self.open_viewer();
         }
         Ok(())
     }
 
+    /// The display the preview shows: the stream's virtual display, else the
+    /// standby one. Returns its device, current rectangle and the display the
+    /// preview belongs on.
+    fn viewer_target(&self) -> Option<(String, RECT, String)> {
+        if let Some(Active { kind: Kind::Virtual { device, bounds, host_device, .. }, .. }) = &self.active {
+            return Some((device.clone(), *bounds, host_device.clone()));
+        }
+        let sb = self.standby.as_ref()?;
+        let home = self.cfg.home.as_ref().map(|h| h.monitor_device.clone()).unwrap_or_default();
+        let d = display::find_display(&sb.device).filter(|d| d.attached)?;
+        Some((sb.device.clone(), d.rect(), home))
+    }
+
     fn open_viewer(&mut self) {
-        let fps = self.cfg.viewer_fps;
-        if let Some(Active { kind: Kind::Virtual { bounds, host_device, viewer, .. }, .. }) = &mut self.active {
-            if viewer.as_ref().is_some_and(|v| v.is_open()) {
-                return;
-            }
-            if let Some(old) = viewer.take() {
-                old.close();
-            }
-            // Open the preview on the real (previously main) display
-            let host_rect = display::find_display(host_device)
-                .filter(|d| d.attached)
-                .map(|d| d.rect())
-                .unwrap_or(*bounds);
-            let work = display::work_area_at(host_rect.left + host_rect.width() / 2, host_rect.top + host_rect.height() / 2)
-                .map(|(_, w)| w)
-                .unwrap_or(host_rect);
-            *viewer = Some(Viewer::open(*bounds, work, fps));
-        } else {
+        let Some((device, rect, host_device)) = self.viewer_target() else {
             log(tr!("Vorschau: Kein virtueller Bildschirm aktiv.", "Preview: no virtual display is active."));
+            return;
+        };
+        if self.viewer.as_ref().is_some_and(|v| v.is_open() && v.src() == rect) {
+            return;
+        }
+        self.close_viewer_window();
+        // Open the preview on the real (previously main) display. If that is
+        // switched off, `sync_viewer` moves it there once it is back.
+        let host = viewer_host(&host_device, &device).unwrap_or(rect);
+        let work = display::work_area_at(host.left + host.width() / 2, host.top + host.height() / 2).map(|(_, w)| w).unwrap_or(host);
+        self.viewer = Some(Viewer::open(rect, work, self.cfg.viewer_fps));
+    }
+
+    fn close_viewer_window(&mut self) {
+        if let Some(v) = self.viewer.take() {
+            v.close();
+        }
+    }
+
+    fn close_viewer(&mut self) {
+        self.close_viewer_window();
+        self.viewer_auto = false;
+    }
+
+    /// Once a second while the preview is open: close it when its display is
+    /// gone, reopen it when the display moved or changed size, and get it off the
+    /// streamed display (only the remote device shows that, e.g. when the real
+    /// monitor was off while the preview opened).
+    fn sync_viewer(&mut self) {
+        let Some(v) = &self.viewer else { return };
+        if !v.is_open() {
+            self.close_viewer(); // closed by the user
+            return;
+        }
+        let Some((device, rect, host_device)) = self.viewer_target() else {
+            self.close_viewer();
+            return;
+        };
+        if v.src() != rect {
+            self.open_viewer();
+            return;
+        }
+        let Some(hwnd) = v.hwnd() else { return };
+        if winutil::monitor_rect_of_window(hwnd) != Some(rect) {
+            return;
+        }
+        if let Some(host) = viewer_host(&host_device, &device) {
+            let work = display::work_area_at(host.left + host.width() / 2, host.top + host.height() / 2).map(|(_, w)| w).unwrap_or(host);
+            if winutil::move_window_to(hwnd, host, work) {
+                log(tr!("Vorschau auf den echten Bildschirm verschoben.", "Moved the preview to the real display."));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- standby
+
+    /// The standby display, if it exists and is switched on.
+    fn standby_display(&self) -> Option<DisplayInfo> {
+        display::find_display(&self.standby.as_ref()?.device).filter(|d| d.attached)
+    }
+
+    fn standby_in_use(&self) -> bool {
+        match (&self.standby, &self.active) {
+            (Some(sb), Some(Active { kind: Kind::Virtual { device, .. }, .. })) => device.eq_ignore_ascii_case(&sb.device),
+            _ => false,
+        }
+    }
+
+    /// Creates, changes or removes the standby display to match the settings.
+    /// Leaves it alone while a stream uses it; `restore` calls this again.
+    fn sync_standby(&mut self) {
+        // Screenshot/test copies must never add a display to the real PC.
+        let test_copy = std::env::var_os("SPSC_PAGE").is_some();
+        let want = self.cfg.standby_virtual && !test_copy;
+        if self.standby_in_use() {
+            return;
+        }
+        let mode = Mode { width: self.cfg.standby_width, height: self.cfg.standby_height, hz: self.cfg.standby_hz };
+        match &mut self.standby {
+            Some(_) if !want => self.remove_standby(),
+            Some(sb) if sb.mode != mode => {
+                let m = display::best_mode(&sb.device, mode).unwrap_or(mode);
+                match display::stage(&sb.device, Some(m), None, false).and_then(|_| display::commit()) {
+                    Ok(()) => {
+                        sb.mode = mode;
+                        log(trf!("Virtueller Bildschirm im Leerlauf: jetzt {m}.", "Standby virtual display: now {m}."));
+                    }
+                    Err(e) => log(trf!("Virtueller Bildschirm im Leerlauf: {e}", "Standby virtual display: {e}")),
+                }
+            }
+            Some(_) => {}
+            None if want && self.standby_failed != Some((mode.width, mode.height, mode.hz)) => {
+                if !parsec::is_installed() {
+                    log(tr!("Virtueller Bildschirm im Leerlauf: Der Treiber Parsec VDD fehlt.", "Standby virtual display: the Parsec VDD driver is missing."));
+                    self.standby_failed = Some((mode.width, mode.height, mode.hz));
+                    return;
+                }
+                match create_standby(mode) {
+                    Ok(sb) => {
+                        self.standby_failed = None;
+                        log(trf!("Virtueller Bildschirm im Leerlauf angelegt: {} ({}).", "Standby virtual display added: {} ({}).", sb.mode, sb.device.trim_start_matches("\\\\.\\")));
+                        self.standby = Some(sb);
+                    }
+                    Err(e) => {
+                        self.standby_failed = Some((mode.width, mode.height, mode.hz));
+                        log(trf!("Virtueller Bildschirm im Leerlauf: {e}", "Standby virtual display: {e}"));
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn remove_standby(&mut self) {
+        let Some(sb) = self.standby.take() else { return };
+        if self.viewer.is_some() && self.active.is_none() {
+            self.close_viewer();
+        }
+        // Back to the normal layout first if the standby display was the main one.
+        if let (true, Some(layout)) = (sb.primary, &sb.on_layout) {
+            let _ = display::restore_layout(layout, None);
+        }
+        if let Err(e) = sb.vdd.remove_display(sb.idx) {
+            log(trf!("Fehler beim Entfernen des virtuellen Bildschirms: {e}", "Error removing the virtual display: {e}"));
+        }
+        log(tr!("Virtueller Bildschirm im Leerlauf entfernt.", "Standby virtual display removed."));
+    }
+
+    /// While idle: the standby display becomes the main display when the real
+    /// monitor is switched off, and gives that role back when it is on again.
+    /// Needs the same answer twice in a row (about 4 s), so a monitor waking up
+    /// slowly doesn't make the layout flip back and forth.
+    fn follow_monitor(&mut self) {
+        if self.active.is_some() || !self.cfg.standby_primary_when_off {
+            return;
+        }
+        match &mut self.standby {
+            Some(sb) if Instant::now() >= sb.next_check => sb.next_check = Instant::now() + Duration::from_secs(2),
+            _ => return,
+        }
+        let displays = display::list_displays(false);
+        let home_id = self.cfg.home.as_ref().map(|h| h.monitor_id.as_str()).filter(|id| !id.is_empty());
+        let monitor_on = displays.iter().any(|d| {
+            !d.is_parsec() && d.width > 0 && match home_id {
+                Some(id) => d.monitor_id == id,
+                None => !d.monitor_id.is_empty(),
+            }
+        });
+        let sb = self.standby.as_mut().expect("checked above");
+        if monitor_on && !sb.primary {
+            sb.on_layout = Some(displays); // normal state: remember it
+            sb.flips = 0;
+            return;
+        }
+        if !monitor_on && sb.primary {
+            sb.flips = 0;
+            return;
+        }
+        sb.flips += 1;
+        if sb.flips < 2 {
+            return;
+        }
+        sb.flips = 0;
+        if !monitor_on {
+            let others: Vec<&DisplayInfo> = displays.iter().filter(|d| d.width > 0 && !d.device.eq_ignore_ascii_case(&sb.device)).collect();
+            let right_edge = others.iter().map(|d| d.x + d.width as i32).max().unwrap_or(0);
+            let result = (|| -> Result<(), String> {
+                display::stage(&sb.device, None, Some((0, 0)), true)?;
+                for d in &others {
+                    // The monitor that just went off may refuse; the virtual display matters.
+                    let _ = display::stage(&d.device, None, Some((d.x - right_edge, d.y)), false);
+                }
+                display::commit()
+            })();
+            match result {
+                Ok(()) => {
+                    sb.primary = true;
+                    log(tr!("Monitor aus: Der virtuelle Bildschirm ist jetzt Hauptbildschirm.", "Monitor off: the virtual display is now the main display."));
+                }
+                Err(e) => log(trf!("Monitor aus, Umstellen fehlgeschlagen: {e}", "Monitor off, couldn't switch: {e}")),
+            }
+        } else {
+            sb.primary = false;
+            let result = match &sb.on_layout {
+                Some(layout) => display::restore_layout(layout, None),
+                None => Ok(()),
+            };
+            match result {
+                Ok(()) => log(tr!("Monitor wieder an: Er ist wieder Hauptbildschirm.", "Monitor on again: it is the main display again.")),
+                Err(e) => log(trf!("Monitor wieder an, Umstellen fehlgeschlagen: {e}", "Monitor on again, couldn't switch back: {e}")),
+            }
         }
     }
 
@@ -765,9 +997,11 @@ impl Worker {
         let state = RestoreState::load();
         let (mut vdd, mut virt_device) = (None, None);
         if let Some(a) = active {
-            if let Kind::Virtual { vdd: v, device, viewer, .. } = a.kind {
-                if let Some(viewer) = viewer {
-                    viewer.close();
+            if let Kind::Virtual { vdd: v, device, .. } = a.kind {
+                // A preview the profile opened ends with the stream; one opened
+                // by hand stays while the standby display is there.
+                if self.viewer_auto || self.standby.is_none() {
+                    self.close_viewer();
                 }
                 vdd = v;
                 virt_device = Some(device);
@@ -780,6 +1014,8 @@ impl Worker {
             let _ = v.remove_display(idx);
         }
         RestoreState::clear();
+        // Settings may have changed while the stream used the standby display.
+        self.sync_standby();
         crate::logger::repaint();
     }
 
@@ -872,4 +1108,49 @@ fn restore_saved(st: RestoreState, vdd: Option<(ParsecVdd, u32)>, virt_device: O
             log(tr!("Alte Bildschirmanordnung wiederhergestellt.", "Restored the original display layout."));
         }
     }
+}
+
+/// Where the preview belongs: the display that was the main one before, or else
+/// any other switched-on display that isn't virtual. `None` if there is none.
+fn viewer_host(host_device: &str, virtual_device: &str) -> Option<RECT> {
+    let displays: Vec<DisplayInfo> = display::list_displays(true)
+        .into_iter()
+        .filter(|d| d.attached && d.width > 0 && !d.device.eq_ignore_ascii_case(virtual_device))
+        .collect();
+    displays
+        .iter()
+        .find(|d| d.device.eq_ignore_ascii_case(host_device) && !d.is_parsec())
+        .or_else(|| displays.iter().find(|d| !d.is_parsec()))
+        .map(|d| d.rect())
+}
+
+/// Adds a Parsec virtual display and waits until Windows shows it.
+fn add_parsec_display(layout: &[DisplayInfo]) -> Result<(ParsecVdd, u32, DisplayInfo), String> {
+    let v = ParsecVdd::open()?;
+    let idx = v.add_display()?;
+    let found = wait_for(Duration::from_secs(8), || {
+        display::list_displays(true)
+            .into_iter()
+            .find(|d| d.is_parsec() && !d.monitor_id.is_empty() && !layout.iter().any(|l| l.device == d.device))
+    });
+    match found {
+        Some(d) => Ok((v, idx, d)),
+        None => {
+            let _ = v.remove_display(idx);
+            Err(tr!("Der virtuelle Bildschirm ist nicht erschienen", "The virtual display didn't show up").into())
+        }
+    }
+}
+
+/// The standby display: added as an extra display to the right of the others.
+fn create_standby(want: Mode) -> Result<Standby, String> {
+    let layout = display::list_displays(false);
+    let (vdd, idx, d) = add_parsec_display(&layout)?;
+    let mode = display::best_mode(&d.device, want).unwrap_or(want);
+    let right_edge = layout.iter().filter(|l| l.width > 0).map(|l| l.x + l.width as i32).max().unwrap_or(0);
+    if let Err(e) = display::stage(&d.device, Some(mode), Some((right_edge, 0)), false).and_then(|_| display::commit()) {
+        let _ = vdd.remove_display(idx);
+        return Err(e);
+    }
+    Ok(Standby { vdd, idx, device: d.device, mode: want, on_layout: None, primary: false, flips: 0, next_check: Instant::now() })
 }

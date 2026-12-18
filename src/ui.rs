@@ -715,6 +715,14 @@ fn secondary_button(ui: &mut Ui, text: &str) -> Response {
 /// Explanations for the (i) icons, looked up by the row or group title (either language).
 fn info_text(title: &str) -> Option<&'static str> {
     Some(match title.trim() {
+        "Beim Start anlegen" | "Add on startup" => tr!(
+            "Das Programm legt beim Start einen virtuellen Bildschirm an (Treiber Parsec VDD) und entfernt ihn beim Beenden. Profile mit „Virtueller Bildschirm“ und Quelle Parsec nutzen dann diesen Bildschirm, statt erst beim Stream einen anzulegen.\n\nDer Vorteil: Ein Spiel, das kurz vor dem Stream startet, findet ihn schon. In vielen Spielen kannst du ihn in den Grafikeinstellungen als Bildschirm wählen.\n\nAchtung: Die Maus und neue Fenster können auf den unsichtbaren Bildschirm wandern. Das Vorschaufenster zeigt, was dort ist, und Strg + Alt + Umschalt + V holt ein Fenster dorthin.",
+            "The app adds a virtual display on startup (Parsec VDD driver) and removes it when it quits. Profiles with “Virtual display” and the Parsec source then use this display instead of adding one when the stream starts.\n\nThe benefit: a game that starts just before the stream already finds it. Many games let you pick it as their display in the graphics settings.\n\nNote: the mouse and new windows can wander onto the invisible display. The preview window shows what's there, and Ctrl + Alt + Shift + V moves a window to it."
+        ),
+        "Hauptbildschirm, wenn der Monitor aus ist" | "Main display while the monitor is off" => tr!(
+            "Ist dein Monitor aus, wird der virtuelle Bildschirm nach etwa 4 Sekunden zum Hauptbildschirm. Spiele starten dann dort, auch im exklusiven Vollbild, und der Stream bleibt nicht schwarz.\n\nSchaltest du den Monitor wieder ein, kommt die alte Anordnung zurück. Während eines Streams stellt das Programm hier nichts um.",
+            "When your monitor is off, the virtual display becomes the main display after about 4 seconds. Games then start there, even in exclusive fullscreen, and the stream doesn't go black.\n\nSwitch the monitor back on and the old layout returns. Nothing is switched here during a stream."
+        ),
         "Geräte" | "Devices" => tr!(
             "Jedes Gerät, zu dem Steam schon einmal gestreamt hat, taucht hier von selbst auf, zuerst ausgeschaltet. Den Namen findest du am Steam Deck unter Einstellungen → System → Gerätename.\n\n„Alle anderen Geräte“ gilt für jedes Gerät ohne eigenes, eingeschaltetes Profil.",
             "Every device Steam has streamed to shows up here on its own, switched off at first. On a Steam Deck you'll find the name under Settings → System → Device name.\n\n“All other devices” covers every device that has no profile of its own switched on."
@@ -1826,13 +1834,24 @@ impl App {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                     status_dot(ui, r.center(), dot, st.applied.is_some());
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(RichText::new(title).family(sb()).size(13.0));
-                        match &update_line {
-                            Some(u) => ui.add(egui::Label::new(RichText::new(u).size(12.0).color(ACCENT_TEXT)).truncate()),
-                            None => ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(TEXT2)).truncate()),
-                        };
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // Preview of the virtual display, whenever there is one.
+                        if st.virtual_available {
+                            let hint = if st.viewer_open { tr!("Vorschaufenster schließen", "Close the preview window") } else { tr!("Zeigt den virtuellen Bildschirm in einem Fenster", "Shows the virtual display in a window") };
+                            if chip(ui, st.viewer_open, tr!("Vorschau", "Preview")).on_hover_text(hint).clicked() {
+                                let _ = self.tx.send(if st.viewer_open { Command::CloseViewer } else { Command::OpenViewer });
+                            }
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.label(RichText::new(title).family(sb()).size(13.0));
+                                match &update_line {
+                                    Some(u) => ui.add(egui::Label::new(RichText::new(u).size(12.0).color(ACCENT_TEXT)).truncate()),
+                                    None => ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(TEXT2)).truncate()),
+                                };
+                            });
+                        });
                     });
                 });
             });
@@ -2676,6 +2695,63 @@ impl App {
 
     // ------------------------------------------------------------- settings
 
+    /// Settings: a virtual display that exists while the app runs.
+    fn standby_group(&mut self, ui: &mut Ui, st: &Status) {
+        let c = &mut self.cfg;
+        group(ui, Some(tr!("Virtueller Bildschirm", "Virtual display")), |ui| {
+            row(ui, true, tr!("Beim Start anlegen", "Add on startup"), Some(tr!("Hält einen virtuellen Bildschirm bereit, solange das Programm läuft. Spiele finden ihn schon vor dem Stream.", "Keeps a virtual display while the app runs. Games find it before the stream starts.")), |ui| {
+                toggle(ui, &mut c.standby_virtual);
+            });
+            if !c.standby_virtual {
+                return;
+            }
+            if !st.parsec_installed {
+                row_block(ui, false, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(tr!("Dafür fehlt der Treiber Parsec VDD.", "This needs the Parsec VDD driver.")).color(ORANGE));
+                        ui.hyperlink_to(tr!("Download und Anleitung", "Download and guide"), parsec::DOWNLOAD_URL);
+                    });
+                });
+            }
+            row_block(ui, false, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(tr!("Auflösung", "Resolution"));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt("standby_hz").width(90.0).selected_text(format!("{} Hz", c.standby_hz)).show_ui(ui, |ui| {
+                            for z in HZ_CHOICES {
+                                ui.selectable_value(&mut c.standby_hz, *z, format!("{z} Hz"));
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.add(egui::DragValue::new(&mut c.standby_height).range(360..=4320).speed(8.0));
+                        ui.label(RichText::new("×").color(TEXT2));
+                        ui.add(egui::DragValue::new(&mut c.standby_width).range(640..=7680).speed(8.0));
+                    });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for (name, w, h) in PRESETS {
+                        let sel = c.standby_width == *w && c.standby_height == *h;
+                        if chip(ui, sel, &format!("{name}  {w} × {h}")).clicked() {
+                            c.standby_width = *w;
+                            c.standby_height = *h;
+                        }
+                    }
+                });
+            });
+            row(ui, false, tr!("Hauptbildschirm, wenn der Monitor aus ist", "Main display while the monitor is off"), Some(tr!("Schaltest du deinen Monitor aus, starten Spiele auf dem virtuellen Bildschirm. Ist er wieder an, ist er wieder Hauptbildschirm.", "Switch your monitor off and games start on the virtual display. Switch it on and it is the main display again.")), |ui| {
+                toggle(ui, &mut c.standby_primary_when_off);
+            });
+            let (color, text) = match &st.standby_info {
+                Some(info) if st.standby_primary => (GREEN, trf!("Aktiv: {info}, gerade Hauptbildschirm", "Active: {info}, main display right now")),
+                Some(info) => (GREEN, trf!("Aktiv: {info}, Zusatzbildschirm", "Active: {info}, extra display")),
+                None => (TEXT2, tr!("Nicht aktiv. Gründe stehen im Protokoll.", "Not active. The log says why.").to_string()),
+            };
+            row(ui, false, tr!("Zustand", "State"), None, |ui| {
+                ui.label(RichText::new(text).color(color));
+            });
+        });
+    }
+
     fn settings_view(&mut self, ui: &mut Ui, st: &Status) {
         Self::header(ui, tr!("Einstellungen", "Settings"), tr!("So verhält sich das Programm", "How the app behaves"), |ui| {
             if coffee_button(ui).clicked() {
@@ -2708,6 +2784,7 @@ impl App {
         self.programs_group(ui);
         self.updates_group(ui, st);
         self.notifications_group(ui);
+        self.standby_group(ui, st);
         group(ui, Some(tr!("Vorschau des virtuellen Bildschirms", "Virtual display preview")), |ui| {
             row(ui, true, tr!("Bildrate der Vorschau", "Preview frame rate"), Some(tr!("Nur für das Vorschaufenster: Mehr ist flüssiger, kostet aber Leistung. Auf den Stream hat das keinen Einfluss.", "Preview window only: higher is smoother but costs performance. It doesn't affect the stream.")), |ui| {
                 ui.add(egui::Slider::new(&mut self.cfg.viewer_fps, 5..=60));
@@ -3094,7 +3171,7 @@ impl App {
         });
 
         group(ui, Some(tr!("Häufige Fragen", "Common questions")), |ui| {
-            let faq: [(&str, &str); 7] = [
+            let faq: [(&str, &str); 11] = [
                 (
                     tr!("Beim Stream passiert nichts.", "Nothing happens when I stream."),
                     tr!(
@@ -3121,6 +3198,34 @@ impl App {
                     tr!(
                         "Im Modus „Virtueller Bildschirm“ hilft „Zum Hauptbildschirm machen“. Einzelne Fenster schiebst du mit Strg + Alt + Umschalt + V hinüber.",
                         "In “Virtual display” mode, turn on “Make it the main display”. Move single windows across with Ctrl + Alt + Shift + V."
+                    ),
+                ),
+                (
+                    tr!("Virtueller Bildschirm: Im Stream ist das Bild schwarz.", "Virtual display: the stream shows a black picture."),
+                    tr!(
+                        "Meist läuft das Spiel im exklusiven Vollbild. Es ist gestartet, bevor es den virtuellen Bildschirm gab, und zeichnet nach dem Verschieben weiter für den alten Bildschirm. Stell im Spiel „Randloses Fenster“ (auch „Vollbild im Fenster“) ein. Oder schalte unter Einstellungen → Virtueller Bildschirm „Beim Start anlegen“ ein, dann gibt es ihn schon vor dem Spiel. Oder starte erst den Stream, etwa den Desktop, und dann das Spiel.",
+                        "Usually the game runs in exclusive fullscreen. It started before the virtual display existed and keeps drawing for the old display after it was moved. Set the game to “Borderless window” (also called “Windowed fullscreen”). Or turn on Settings → Virtual display → “Add on startup”, so it exists before the game. Or start the stream first, for example the desktop, and the game after that."
+                    ),
+                ),
+                (
+                    tr!("Virtueller Bildschirm: Mein Monitor wechselt trotzdem die Auflösung.", "Virtual display: my monitor still changes resolution."),
+                    tr!(
+                        "Das macht das Spiel, nicht dieses Programm: Im exklusiven Vollbild stellt es den Bildschirm um, auf dem es startet. Die Windows-Taste holt die alte Auflösung zurück, weil das Spiel dann den Vollbildmodus verlässt. Abhilfe wie oben: „Randloses Fenster“ im Spiel oder das Spiel erst nach dem Streamstart starten. Im Protokoll siehst du, dass das Programm deinen Monitor nicht angefasst hat.",
+                        "That is the game, not this app: in exclusive fullscreen it changes the display it starts on. The Windows key brings the old resolution back because the game leaves fullscreen. Same fix as above: “Borderless window” in the game, or start the game after the stream. The log shows that the app didn't touch your monitor."
+                    ),
+                ),
+                (
+                    tr!("Das Vorschaufenster ist nicht zu sehen.", "I can't see the preview window."),
+                    tr!(
+                        "Ist der Monitor beim Streamstart aus, meldet Windows ihn nicht. Die Vorschau landet dann zuerst auf dem virtuellen Bildschirm und kommt auf den Monitor, sobald er wieder an ist. Sonst prüfe, ob im Profil „Vorschaufenster beim Stream öffnen“ an ist, oder öffne sie über das Tray-Menü.",
+                        "If the monitor is off when the stream starts, Windows doesn't report it. The preview then opens on the virtual display first and moves to the monitor as soon as it is back on. Otherwise check that “Open preview while streaming” is on in the profile, or open it from the tray menu."
+                    ),
+                ),
+                (
+                    tr!("Es gibt zwei virtuelle Bildschirme.", "There are two virtual displays."),
+                    tr!(
+                        "Den zweiten legt meist ein anderes Programm an, zum Beispiel „ParsecVDisplay“ oder Parsec selbst. Dieses Programm braucht nur den Treiber Parsec VDD. Beende das andere Programm, wenn du es nicht brauchst, sonst verschiebt sein Bildschirm die Anordnung.",
+                        "The second one usually comes from another program, such as “ParsecVDisplay” or Parsec itself. This app only needs the Parsec VDD driver. Quit the other program if you don't need it, or its display will shift the layout."
                     ),
                 ),
                 (
@@ -3258,7 +3363,12 @@ impl eframe::App for App {
             .show(ctx, |ui| self.sidebar(ui, &st));
 
         egui::CentralPanel::default().frame(egui::Frame::default().fill(BG)).show(ctx, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+            // Screenshots of the lower part of a page: SPSC_SCROLL=<pixels> (only with SPSC_PAGE).
+            if let Some(px) = std::env::var_os("SPSC_PAGE").and(std::env::var("SPSC_SCROLL").ok()).and_then(|v| v.parse::<f32>().ok()) {
+                area = area.vertical_scroll_offset(px);
+            }
+            area.show(ui, |ui| {
                 // Centred column: grows with the window up to a readable width (the log
                 // may use more), with at least 40 px on each side.
                 let max_w = if self.sel == Sel::Log { 1400.0 } else { 960.0 };

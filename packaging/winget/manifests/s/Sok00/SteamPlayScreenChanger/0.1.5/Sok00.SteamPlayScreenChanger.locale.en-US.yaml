@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
 PackageIdentifier: Sok00.SteamPlayScreenChanger
-PackageVersion: 0.1.4
+PackageVersion: 0.1.5
 PackageLocale: en-US
 Publisher: Sok00
 PublisherUrl: https://github.com/Sok00
@@ -24,6 +24,6 @@ Tags:
 - display
 - virtual-display
 - gaming
-ReleaseNotesUrl: https://github.com/Sok00/SteamPlay-Screen-Changer/releases/tag/v0.1.4
+ReleaseNotesUrl: https://github.com/Sok00/SteamPlay-Screen-Changer/releases/tag/v0.1.5
 ManifestType: defaultLocale
 ManifestVersion: 1.10.0
